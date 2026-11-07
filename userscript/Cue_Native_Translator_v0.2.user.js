@@ -245,6 +245,12 @@
     `,
     filter: `
       <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
+    `,
+    minus: `
+      <path d="M5 12h14"/>
+    `,
+    plus: `
+      <path d="M12 5v14M5 12h14"/>
     `
   };
 
@@ -1450,7 +1456,7 @@
         text-align: center;
       }
 
-      select, input[type="text"] {
+      select, input[type="text"], input[type="password"] {
         background: #24252a;
         border: 1px solid var(--cue-border);
         border-radius: 7px;
@@ -1589,6 +1595,22 @@
 
       <!-- MODE 1: AI SUBTITLES -->
       <div id="section-ai-mode">
+        <details id="ai-config-details" style="margin-bottom:8px;background:#151619;border:1px solid var(--cue-border);border-radius:7px;padding:6px 8px;font-size:11px;">
+          <summary style="cursor:pointer;color:var(--cue-muted);user-select:none;outline:none;font-size:11px;font-weight:550;">
+            ⚙️ 服务连接配置 (API & Token)
+          </summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+            <div>
+              <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px;">API 服务地址</label>
+              <input id="ai-api-endpoint" type="text" placeholder="http://127.0.0.1:18092" style="font-size:11px;padding:4px 6px;">
+            </div>
+            <div>
+              <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px;">访问令牌 (Token)</label>
+              <input id="ai-api-token" type="password" placeholder="输入 X-Cue-Token" style="font-size:11px;padding:4px 6px;">
+            </div>
+          </div>
+        </details>
+
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <div>
             <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">模型</label>
@@ -1612,7 +1634,10 @@
         <div id="ai-progress-box" class="progress-box" hidden>
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <small style="font-size:10.5px"><b>翻译中...</b></small>
-            <small id="ai-progress-text" style="font-size:10.5px">0%</small>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <small id="ai-progress-text" style="font-size:10.5px">0%</small>
+              <button id="btn-cancel-ai" class="step-button" style="min-height:20px;padding:1px 6px;font-size:10px;color:#ff626b;" title="中止进行中的任务">取消</button>
+            </div>
           </div>
           <div class="progress-track"><div id="ai-progress-bar" class="progress-bar"></div></div>
         </div>
@@ -1774,6 +1799,13 @@
     $('btn-mode-local').classList.toggle('active', activeMode === 'local');
     $('section-ai-mode').hidden = activeMode !== 'ai';
     $('section-local-mode').hidden = activeMode !== 'local';
+
+    if ($('ai-api-endpoint') && shadow.activeElement !== $('ai-api-endpoint')) {
+      $('ai-api-endpoint').value = getApiEndpoint();
+    }
+    if ($('ai-api-token') && shadow.activeElement !== $('ai-api-token')) {
+      $('ai-api-token').value = getApiToken();
+    }
 
     if (activeMode === 'local') {
       $('localFileName').textContent = filename || '支持本地拖拽或导入 .srt / .vtt';
@@ -1954,6 +1986,26 @@
 
   $('ai-model').onchange = (e) => setSelectedModel(e.target.value);
   $('ai-target-lang').onchange = (e) => setTargetLanguage(e.target.value);
+
+  if ($('ai-api-endpoint')) {
+    $('ai-api-endpoint').onchange = (e) => {
+      setApiEndpoint(e.target.value);
+      recordActivity();
+    };
+  }
+  if ($('ai-api-token')) {
+    $('ai-api-token').onchange = (e) => {
+      setApiToken(e.target.value);
+      recordActivity();
+    };
+  }
+  if ($('btn-cancel-ai')) {
+    $('btn-cancel-ai').onclick = () => {
+      cancelAiJob();
+      refreshUI();
+      recordActivity();
+    };
+  }
 
   // Timing Offset
   $('minus5').onclick = () => adjustOffset(-0.5);

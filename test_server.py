@@ -487,7 +487,12 @@ def test_userscript_v02_alignment_and_node_check():
     assert "btn-toggle-sdh" in code, "Missing btn-toggle-sdh button"
     assert "cue_filter_sdh" in code, "Missing cue_filter_sdh localStorage key"
     assert "function render()" in code, "Missing render() helper"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size)")
+    assert "minus: `" in code and "plus: `" in code, "Missing minus and plus SVG icon paths in paths map"
+    assert "ai-config-details" in code, "Missing ai-config-details collapsible section"
+    assert "ai-api-endpoint" in code, "Missing ai-api-endpoint input"
+    assert "ai-api-token" in code, "Missing ai-api-token input"
+    assert "btn-cancel-ai" in code, "Missing btn-cancel-ai button"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button)")
 
 
 def test_sdh_filtering():
