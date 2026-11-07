@@ -468,7 +468,12 @@ def test_userscript_v02_alignment_and_node_check():
     assert "data-weight" in code, "Missing font weight selector"
     assert "cue_bottom_offset_percent" in code, "Missing vertical bottom position offset"
     assert "activeOverlay" not in code, "Old activeOverlay was not removed"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, old overlay removed)")
+    assert "purgeLegacyTracks" in code, "Missing purgeLegacyTracks to remove conflicting <track> elements"
+    assert "btn-mode-ai" in code and "btn-mode-local" in code, "Missing mutually exclusive mode switcher"
+    assert "caption.textContent = text" in code, "Missing single-line pure text caption.textContent rendering"
+    assert "isDragging" in code, "Missing draggable panel implementation"
+    assert "clampedFontRatio" in code, "Missing clamped font ratio protection"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed)")
 
 
 def main():
