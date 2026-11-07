@@ -421,12 +421,17 @@ def test_clean_subtitle_text_unit():
     print("\n--- Test 11: Backend clean_subtitle_text Unit Tests ---")
     assert clean_subtitle_text("1945年\n大戦末期の大戸島飛行場") == "1945年 大戦末期の大戸島飛行場"
     assert clean_subtitle_text("1945年\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
+    assert clean_subtitle_text("1945年\\\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
+    assert clean_subtitle_text("1945年\\\\\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
+    assert clean_subtitle_text("1945年\\\\\\\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
     assert clean_subtitle_text("-（末次）不清楚！\\n-（稻垣）怎么回事！") == "-（末次）不清楚！ -（稻垣）怎么回事！"
+    assert clean_subtitle_text("-（末次）不清楚！\\\\n-（稻垣）怎么回事！") == "-（末次）不清楚！ -（稻垣）怎么回事！"
     assert clean_subtitle_text("Hello\r\nWorld\\nTest\rWord") == "Hello World Test Word"
+    assert clean_subtitle_text("Hello\\\\r\\\\nWorld") == "Hello World"
     assert clean_subtitle_text("  多重   空格  \n\n  换行  ") == "多重 空格 换行"
     assert clean_subtitle_text("") == ""
     assert clean_subtitle_text(None) == ""
-    print("  [PASS] clean_subtitle_text unit assertions passed")
+    print("  [PASS] clean_subtitle_text unit assertions passed (including multi-backslash \\n, \\\\n, \\\\\\n)")
 
 
 def test_userscript_v02_alignment_and_node_check():
@@ -440,20 +445,23 @@ def test_userscript_v02_alignment_and_node_check():
     print("  [PASS] node --check passed with 0 syntax errors")
 
     # 2. Node.js execution check of cleanSubtitleText
-    node_eval = """
+    node_eval = r"""
     const cleanSubtitleText = (text) => String(text || '')
-      .replace(/\\\\[rn]/g, ' ')
-      .replace(/[\\r\\n]+/g, ' ')
-      .replace(/\\s{2,}/g, ' ')
+      .replace(/\\+[rn]/g, ' ')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
       .trim();
 
-    if (cleanSubtitleText('1945年\\n大戦末期') !== '1945年 大戦末期') process.exit(1);
-    if (cleanSubtitleText('Hello\\r\\nWorld') !== 'Hello World') process.exit(2);
-    if (cleanSubtitleText(' -（末次）不清楚！\\\\n-（稻垣）怎么回事！ ') !== '-（末次）不清楚！ -（稻垣）怎么回事！') process.exit(3);
+    if (cleanSubtitleText('1945年\n大戦末期') !== '1945年 大戦末期') process.exit(1);
+    if (cleanSubtitleText('1945年\\n大戦末期') !== '1945年 大戦末期') process.exit(2);
+    if (cleanSubtitleText('Hello\\r\\nWorld') !== 'Hello World') process.exit(3);
+    if (cleanSubtitleText(' -（末次）不清楚！\\\\n-（稻垣）怎么回事！ ') !== '-（末次）不清楚！ -（稻垣）怎么回事！') process.exit(4);
+    if (cleanSubtitleText('line1\\\\\\nline2') !== 'line1 line2') process.exit(5);
+    if (cleanSubtitleText('line1\\\\\\\\nline2') !== 'line1 line2') process.exit(6);
     """
     p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
     assert p_node.returncode == 0, f"Node cleanSubtitleText execution failed with code {p_node.returncode}: {p_node.stderr}"
-    print("  [PASS] Userscript cleanSubtitleText JavaScript evaluation verified")
+    print("  [PASS] Userscript cleanSubtitleText JavaScript evaluation verified (zero residual backslashes on \\n / \\\\n / \\\\\\n)")
 
     # 3. Static verification of architectural features
     with open(script_path, "r", encoding="utf-8") as f:
@@ -464,6 +472,8 @@ def test_userscript_v02_alignment_and_node_check():
     assert "BracketLeft" in code and "BracketRight" in code, "Missing Option + [ / ] keyboard shortcuts"
     assert "sampleNativeStyle" in code, "Missing sampleNativeStyle"
     assert "restoreDefaultStyle" in code, "Missing restoreDefaultStyle"
+    assert "closest('rt, rp, [ruby=\"text\"]')" in code, "Missing closest ruby check in sampleNativeStyle"
+    assert "maxFontSize" in code, "Missing max font size selection in sampleNativeStyle"
     assert "pingfang" in code and "noto-sans" in code and "kaiti" in code and "songti" in code and "yuanti" in code, "Missing font family options"
     assert "data-weight" in code, "Missing font weight selector"
     assert "cue_bottom_offset_percent" in code, "Missing vertical bottom position offset"
@@ -477,7 +487,7 @@ def test_userscript_v02_alignment_and_node_check():
     assert "btn-toggle-sdh" in code, "Missing btn-toggle-sdh button"
     assert "cue_filter_sdh" in code, "Missing cue_filter_sdh localStorage key"
     assert "function render()" in code, "Missing render() helper"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter)")
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size)")
 
 
 def test_sdh_filtering():

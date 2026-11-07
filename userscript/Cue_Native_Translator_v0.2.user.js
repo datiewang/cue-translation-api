@@ -28,7 +28,7 @@
   // Clean Subtitle Text Helper (Front-end guarantee: zero \n or \\n)
   function cleanSubtitleText(text) {
     return String(text || '')
-      .replace(/\\[rn]/g, ' ')
+      .replace(/\\+[rn]/g, ' ')
       .replace(/[\r\n]+/g, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim();
@@ -494,13 +494,24 @@
       return;
     }
 
-    // Ignore <rt> and ruby annotations to avoid abnormal scale
+    // Exclude <rt>, <rp>, and [ruby="text"] annotations, and select the span with the MAXIMUM font size
     const spans = Array.from(container.querySelectorAll('span'));
-    const sample = spans.reverse().find((el) =>
-      el.textContent.trim() &&
-      el.tagName.toLowerCase() !== 'rt' &&
-      el.getBoundingClientRect().height > 0
-    ) || container;
+    const validSpans = spans.filter((el) => {
+      if (!el.textContent.trim()) return false;
+      if (el.closest && el.closest('rt, rp, [ruby="text"]')) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+
+    let sample = container;
+    let maxFontSize = 0;
+    for (const el of validSpans) {
+      const fs = parseFloat(getComputedStyle(el).fontSize) || 0;
+      if (fs > maxFontSize) {
+        maxFontSize = fs;
+        sample = el;
+      }
+    }
 
     const style = getComputedStyle(sample);
     const box = container.getBoundingClientRect();
