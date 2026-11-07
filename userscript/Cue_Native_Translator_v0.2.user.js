@@ -409,12 +409,13 @@
   }
 
   function formatTimeVtt(sec) {
-    const s = Math.max(0, sec);
-    const hrs = Math.floor(s / 3600);
-    const mins = Math.floor((s % 3600) / 60);
-    const secs = (s % 60).toFixed(3);
-    const [intSecs, ms] = secs.split('.');
-    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(intSecs).padStart(2, '0')}.${ms.padEnd(3, '0')}`;
+    const totalMs = Math.max(0, Math.round(Number(sec || 0) * 1000));
+    const ms = totalMs % 1000;
+    const totalSec = Math.floor(totalMs / 1000);
+    const s = totalSec % 60;
+    const mins = Math.floor(totalSec / 60) % 60;
+    const hrs = Math.floor(totalSec / 3600);
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
   }
 
   function parseCuesFromEntry(entry) {
@@ -426,7 +427,10 @@
       try {
         const parser = new DOMParser();
         const xmlDoc = parser.parseFromString(text, 'text/xml');
-        const pElements = xmlDoc.getElementsByTagName('p');
+        let pElements = xmlDoc.getElementsByTagNameNS ? xmlDoc.getElementsByTagNameNS('*', 'p') : [];
+        if (!pElements || pElements.length === 0) {
+          pElements = xmlDoc.getElementsByTagName('p');
+        }
         for (let i = 0; i < pElements.length; i++) {
           const p = pElements[i];
           const id = p.getAttribute('xml:id') || p.getAttribute('id') || `subtitle${i + 1}`;
@@ -782,7 +786,10 @@
 
     // Clone XML and replace <p> texts
     const clonedDoc = parsedCuesCache.xmlDoc.cloneNode(true);
-    const pElements = clonedDoc.getElementsByTagName('p');
+    let pElements = clonedDoc.getElementsByTagNameNS ? clonedDoc.getElementsByTagNameNS('*', 'p') : [];
+    if (!pElements || pElements.length === 0) {
+      pElements = clonedDoc.getElementsByTagName('p');
+    }
     for (let i = 0; i < pElements.length; i++) {
       const p = pElements[i];
       const id = p.getAttribute('xml:id') || p.getAttribute('id') || `subtitle${i + 1}`;

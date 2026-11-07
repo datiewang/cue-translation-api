@@ -8,9 +8,11 @@ Features:
 - Lightweight API token authentication & local loopback bypass
 - SQLite persistent cache (WAL mode, batch-level + cue-level)
 - Full-episode job queue with controlled concurrency, deduplication & live progress polling
-- Cancellation support to protect AI quota
+- Real subprocess tracking & SIGKILL on cancellation to immediately prevent orphan process and quota leak
+- Memory leak prevention: JobManager trims completed in-memory jobs, falls back to SQLite
+- Safe caching: Fallback original text is strictly prevented from poisoning cue_item_cache
+- Context-rich self-healing retry prompt for missing/empty IDs
 - Model registry (Gemini 3.8 Flash, Gemini 4 Argon, Claude Sonnet 5.5, GPT-6 Astra)
-- agy --json-schema structured output with self-healing missing ID recovery for 100% ID alignment
 - Synchronous single-batch translation endpoint (/v1/translate-batch)
 """
 
@@ -43,6 +45,8 @@ DB_PATH = os.path.join(DATA_DIR, "cue_cache.db")
 TOKEN_PATH = os.path.join(DATA_DIR, "api_token.txt")
 HOST = os.environ.get("CUE_API_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CUE_API_PORT", 18092))
+
+MAX_IN_MEMORY_JOBS = 50
 
 AGY_PATH = os.path.expanduser("~/.local/bin/agy")
 CODEX_PATH = os.path.expanduser("~/.local/bin/codex")
@@ -126,6 +130,9 @@ def init_db():
         );
         """)
         
+        # Clean up any potential poisoned fallback entries where translated_text is empty
+        cur.execute("DELETE FROM cue_item_cache WHERE translated_text IS NULL OR TRIM(translated_text) = '';")
+        
         # Persistent jobs table
         cur.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
@@ -158,6 +165,25 @@ def init_db():
 
 
 init_db()
+
+
+class ProcTracker:
+    """Manages real-time process registration and unregistration for cancellation tracking."""
+    def __init__(self, on_register=None, on_unregister=None):
+        self.proc = None
+        self.on_register = on_register
+        self.on_unregister = on_unregister
+
+    def register(self, proc):
+        self.proc = proc
+        if self.on_register:
+            self.on_register(proc)
+
+    def unregister(self, proc=None):
+        p = proc or self.proc
+        if p and self.on_unregister:
+            self.on_unregister(p)
+        self.proc = None
 
 
 def get_model_registry():
@@ -240,7 +266,7 @@ def compute_cues_sha256(cues) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_holder: dict = None):
+def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_tracker: ProcTracker = None):
     schema = {
         "type": "object",
         "properties": {
@@ -272,16 +298,19 @@ def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_holde
         stderr=subprocess.PIPE,
         text=True
     )
-    if proc_holder is not None:
-        proc_holder["proc"] = proc
+    if proc_tracker is not None:
+        proc_tracker.register(proc)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         raise TimeoutError(f"agy translation timed out after {timeout}s")
+    except Exception as e:
+        proc.kill()
+        raise e
     finally:
-        if proc_holder is not None:
-            proc_holder["proc"] = None
+        if proc_tracker is not None:
+            proc_tracker.unregister(proc)
 
     if proc.returncode != 0:
         raise RuntimeError(f"agy exited with code {proc.returncode}: {stderr}")
@@ -303,7 +332,7 @@ def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_holde
     raise ValueError(f"Unable to extract translations from agy response: {stdout[:500]}")
 
 
-def call_codex_translation(prompt: str, timeout: int = 180, proc_holder: dict = None):
+def call_codex_translation(prompt: str, timeout: int = 180, proc_tracker: ProcTracker = None):
     import tempfile
     schema = {
         "type": "object",
@@ -344,16 +373,19 @@ def call_codex_translation(prompt: str, timeout: int = 180, proc_holder: dict = 
             stderr=subprocess.PIPE,
             text=True
         )
-        if proc_holder is not None:
-            proc_holder["proc"] = proc
+        if proc_tracker is not None:
+            proc_tracker.register(proc)
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             raise TimeoutError(f"codex translation timed out after {timeout}s")
+        except Exception as e:
+            proc.kill()
+            raise e
         finally:
-            if proc_holder is not None:
-                proc_holder["proc"] = None
+            if proc_tracker is not None:
+                proc_tracker.unregister(proc)
 
         if proc.returncode != 0:
             raise RuntimeError(f"codex exited with code {proc.returncode}: {stderr}")
@@ -373,14 +405,14 @@ def call_codex_translation(prompt: str, timeout: int = 180, proc_holder: dict = 
                     pass
 
 
-def execute_translation_engine(prompt: str, model: str, proc_holder: dict = None):
+def execute_translation_engine(prompt: str, model: str, proc_tracker: ProcTracker = None):
     if model == "gpt-6-astra":
-        return call_codex_translation(prompt, proc_holder=proc_holder)
+        return call_codex_translation(prompt, proc_tracker=proc_tracker)
     else:
-        return call_agy_translation(prompt, model=model, proc_holder=proc_holder)
+        return call_agy_translation(prompt, model=model, proc_tracker=proc_tracker)
 
 
-def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model: str, proc_holder: dict = None, cancel_check=None):
+def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model: str, proc_tracker: ProcTracker = None, cancel_check=None):
     if not cues:
         return []
     
@@ -426,29 +458,51 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
 """
 
     logger.info(f"Invoking {model} for {len(uncached_cues)} cues...")
-    raw_translations = execute_translation_engine(prompt, model, proc_holder=proc_holder)
+    raw_translations = execute_translation_engine(prompt, model, proc_tracker=proc_tracker)
 
     result_map = dict(cached_map)
     for item in raw_translations:
         if isinstance(item, dict) and "id" in item and "text" in item:
             result_map[item["id"]] = str(item["text"])
 
-    # ID Strict Alignment Check & Self-Healing
+    # ID Strict Alignment Check & Self-Healing with Context
     missing_cues = [c for c in uncached_cues if c["id"] not in result_map or not str(result_map[c["id"]]).strip()]
     if missing_cues:
         logger.warning(f"Self-healing triggered: {len(missing_cues)} missing/empty cues in batch output: {[c['id'] for c in missing_cues[:5]]}")
         if not (cancel_check and cancel_check()):
             heal_payload = []
             for mc in missing_cues:
-                heal_payload.append({"id": mc["id"], "text": mc.get("text", "")})
-            heal_prompt = f"""注意：前次翻译返回缺失了以下几条字幕，请精准补全这 {len(heal_payload)} 条字幕的 {target_lang} 译文。
-严格遵守：只翻译 text 字段，保留原始 id，不得遗漏任何一条。
+                idx = uncached_cues.index(mc) if mc in uncached_cues else -1
+                ctx_before = []
+                if idx > 0:
+                    for prev_c in uncached_cues[max(0, idx - 2):idx]:
+                        ctx_before.append({
+                            "id": prev_c["id"],
+                            "text": prev_c.get("text", ""),
+                            "translated": result_map.get(prev_c["id"], "")
+                        })
+                ctx_after = []
+                if idx >= 0 and idx + 1 < len(uncached_cues):
+                    for next_c in uncached_cues[idx + 1:min(len(uncached_cues), idx + 3)]:
+                        ctx_after.append({
+                            "id": next_c["id"],
+                            "text": next_c.get("text", ""),
+                            "translated": result_map.get(next_c["id"], "")
+                        })
+                heal_payload.append({
+                    "id": mc["id"],
+                    "text": mc.get("text", ""),
+                    "context_before": ctx_before,
+                    "context_after": ctx_after
+                })
+            heal_prompt = f"""注意：前次翻译返回缺失了以下几条字幕，请结合给出的前后相邻上下文（包括已翻译的译文），精准补全这 {len(heal_payload)} 条字幕的 {target_lang} 译文，保持人名、称谓、语气连贯一致。
+严格遵守：只翻译每个条目的 target text，保留原始 id，不得遗漏任何一条。
 
-缺失的 cues:
-{json.dumps(heal_payload, ensure_ascii=False)}
+缺失的 cues（含前后参考语境）:
+{json.dumps(heal_payload, ensure_ascii=False, indent=2)}
 """
             try:
-                healed = execute_translation_engine(heal_prompt, model, proc_holder=proc_holder)
+                healed = execute_translation_engine(heal_prompt, model, proc_tracker=proc_tracker)
                 for item in healed:
                     if isinstance(item, dict) and "id" in item and "text" in item:
                         result_map[item["id"]] = str(item["text"])
@@ -461,28 +515,30 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     for c in cues:
         cid = c["id"]
         ctext = c.get("text", "")
-        if cid in result_map and result_map[cid].strip():
+        # ONLY genuinely translated non-empty text that differs from source may be saved to item cache
+        if cid in result_map and result_map[cid].strip() and result_map[cid].strip() != ctext.strip():
             trans_text = result_map[cid]
+            items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, model, trans_text))
         else:
-            # Fallback to original text to preserve array structure
-            trans_text = ctext
-            logger.warning(f"Fallback to original text for missing cue id {cid}")
+            # Fallback to original text for assembling response ONLY, NEVER pollute cue_item_cache
+            trans_text = result_map.get(cid) or ctext
+            logger.warning(f"Fallback without caching for cue id {cid}")
         final_translations.append({"id": cid, "text": trans_text})
-        items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, model, trans_text))
 
     # Persist newly translated items into cue_item_cache
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.executemany("""
-            INSERT OR REPLACE INTO cue_item_cache (text_hash, source_lang, target_lang, model, translated_text)
-            VALUES (?, ?, ?, ?, ?)
-        """, items_to_cache)
-        conn.commit()
-    except Exception as e:
-        logger.warning(f"Failed to update cue_item_cache: {e}")
-    finally:
-        conn.close()
+    if items_to_cache:
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.executemany("""
+                INSERT OR REPLACE INTO cue_item_cache (text_hash, source_lang, target_lang, model, translated_text)
+                VALUES (?, ?, ?, ?, ?)
+            """, items_to_cache)
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"Failed to update cue_item_cache: {e}")
+        finally:
+            conn.close()
 
     return final_translations
 
@@ -528,6 +584,21 @@ class Job:
         self.active_procs = []
         self.lock = threading.Lock()
         self.all_translations = None
+
+    def register_proc(self, proc):
+        with self.lock:
+            if proc:
+                self.active_procs.append(proc)
+                if self.cancel_requested.is_set():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def unregister_proc(self, proc):
+        with self.lock:
+            if proc in self.active_procs:
+                self.active_procs.remove(proc)
 
     def to_progress_dict(self):
         with self.lock:
@@ -589,6 +660,17 @@ class JobManager:
         self.jobs = {}
         self.lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=6)
+
+    def _prune_old_jobs(self):
+        """Keep memory bounded, dropping finished jobs that are already in SQLite."""
+        if len(self.jobs) > MAX_IN_MEMORY_JOBS:
+            removable = [
+                jid for jid, j in self.jobs.items()
+                if j.status in ("completed", "cancelled", "failed")
+            ]
+            excess = len(self.jobs) - MAX_IN_MEMORY_JOBS
+            for jid in removable[:excess]:
+                self.jobs.pop(jid, None)
 
     def find_active_job(self, source_fingerprint: str, target_lang: str, model: str):
         with self.lock:
@@ -669,6 +751,7 @@ class JobManager:
             conn.close()
 
         with self.lock:
+            self._prune_old_jobs()
             self.jobs[job.id] = job
 
         if all_cached:
@@ -703,15 +786,11 @@ class JobManager:
         def process_batch(b):
             if job.cancel_requested.is_set():
                 return
-            proc_holder = {"proc": None}
             
-            def on_proc_register(p):
-                with job.lock:
-                    if p:
-                        job.active_procs.append(p)
-                    else:
-                        if proc_holder.get("proc") in job.active_procs:
-                            job.active_procs.remove(proc_holder["proc"])
+            proc_tracker = ProcTracker(
+                on_register=job.register_proc,
+                on_unregister=job.unregister_proc
+            )
 
             try:
                 trans = translate_cues_with_alignment(
@@ -719,7 +798,7 @@ class JobManager:
                     source_lang=job.source_lang,
                     target_lang=job.target_lang,
                     model=job.model,
-                    proc_holder=proc_holder,
+                    proc_tracker=proc_tracker,
                     cancel_check=lambda: job.cancel_requested.is_set()
                 )
                 if job.cancel_requested.is_set():
@@ -754,6 +833,9 @@ class JobManager:
                     job.message = f"正在翻译第 {min(job.completed_batches + 1, job.total_batches)}/{job.total_batches} 批 ({job.completed_cues}/{job.total_cues} 条)..."
                 job.persist_to_db()
             except Exception as e:
+                if job.cancel_requested.is_set():
+                    logger.info(f"Batch {b['index']} cancelled during execution")
+                    return
                 logger.error(f"Error translating batch {b['index']} for job {job.id}: {e}", exc_info=True)
                 with job.lock:
                     job.error = str(e)
@@ -770,13 +852,14 @@ class JobManager:
                 try:
                     f.result()
                 except Exception as e:
-                    if not job.cancel_requested.is_set():
-                        with job.lock:
-                            job.status = "failed"
-                            job.message = f"翻译发生异常: {e}"
-                        job.persist_to_db()
-                        worker_pool.shutdown(wait=False, cancel_futures=True)
-                        return
+                    if job.cancel_requested.is_set():
+                        break
+                    with job.lock:
+                        job.status = "failed"
+                        job.message = f"翻译发生异常: {e}"
+                    job.persist_to_db()
+                    worker_pool.shutdown(wait=False, cancel_futures=True)
+                    return
 
             if job.cancel_requested.is_set():
                 with job.lock:
@@ -1118,7 +1201,6 @@ class CueRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Unknown endpoint: {self.path}"})
 
     def log_message(self, format, *args):
-        # Override to use standard logging
         logger.debug("%s - - [%s] %s" % (self.client_address[0], self.log_date_time_string(), format % args))
 
 
