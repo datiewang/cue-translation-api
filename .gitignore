@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+data/cue_cache.db*
+data/api_token.txt
+downloads/

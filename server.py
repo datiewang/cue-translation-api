@@ -1,0 +1,1139 @@
+#!/usr/bin/env python3
+"""
+Cue Dedicated AI Subtitle Translation API Server
+Listens on 127.0.0.1:18092
+Supports /cue-api/v1/* and /v1/* dual path routing.
+Features:
+- Dual-path routing & CORS preflight handling (Netflix, Safari/Chrome extensions, Tailscale, Remote)
+- Lightweight API token authentication & local loopback bypass
+- SQLite persistent cache (WAL mode, batch-level + cue-level)
+- Full-episode job queue with controlled concurrency, deduplication & live progress polling
+- Cancellation support to protect AI quota
+- Model registry (Gemini 3.8 Flash, Gemini 4 Argon, Claude Sonnet 5.5, GPT-6 Astra)
+- agy --json-schema structured output with self-healing missing ID recovery for 100% ID alignment
+- Synchronous single-batch translation endpoint (/v1/translate-batch)
+"""
+
+import os
+import sys
+import json
+import time
+import re
+import secrets
+import hashlib
+import logging
+import sqlite3
+import shutil
+import subprocess
+import threading
+from urllib.parse import urlparse, parse_qs
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from concurrent.futures import ThreadPoolExecutor
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [cue-api] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger("cue-translation-api")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "cue_cache.db")
+TOKEN_PATH = os.path.join(DATA_DIR, "api_token.txt")
+HOST = os.environ.get("CUE_API_HOST", "127.0.0.1")
+PORT = int(os.environ.get("CUE_API_PORT", 18092))
+
+AGY_PATH = os.path.expanduser("~/.local/bin/agy")
+CODEX_PATH = os.path.expanduser("~/.local/bin/codex")
+
+if not os.path.exists(AGY_PATH):
+    which_agy = shutil.which("agy")
+    if which_agy:
+        AGY_PATH = which_agy
+
+if not os.path.exists(CODEX_PATH):
+    which_codex = shutil.which("codex")
+    if which_codex:
+        CODEX_PATH = which_codex
+
+
+def get_or_create_token():
+    env_token = os.environ.get("CUE_API_TOKEN")
+    if env_token and env_token.strip():
+        return env_token.strip()
+    if os.path.exists(TOKEN_PATH):
+        try:
+            with open(TOKEN_PATH, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+                if token:
+                    return token
+        except Exception as e:
+            logger.warning(f"Failed to read existing token file: {e}")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    token = secrets.token_hex(16)  # 32 characters
+    with open(TOKEN_PATH, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+    try:
+        os.chmod(TOKEN_PATH, 0o600)
+    except Exception:
+        pass
+    logger.info(f"Generated new persistent API token at {TOKEN_PATH}")
+    return token
+
+ACTIVE_TOKEN = get_or_create_token()
+
+
+def get_db_connection():
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=NORMAL;")
+        
+        # Batch-level cache
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS batch_cache (
+            source_fingerprint TEXT,
+            target_lang TEXT,
+            model TEXT,
+            batch_index INTEGER,
+            batch_cues_sha256 TEXT,
+            cue_count INTEGER,
+            translations_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (source_fingerprint, target_lang, model, batch_index, batch_cues_sha256)
+        );
+        """)
+        
+        # Single cue item cache
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS cue_item_cache (
+            text_hash TEXT,
+            source_lang TEXT,
+            target_lang TEXT,
+            model TEXT,
+            translated_text TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (text_hash, source_lang, target_lang, model)
+        );
+        """)
+        
+        # Persistent jobs table
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            job_id TEXT PRIMARY KEY,
+            video_id TEXT,
+            source_fingerprint TEXT,
+            source_lang TEXT,
+            target_lang TEXT,
+            model TEXT,
+            status TEXT,
+            batch_size INTEGER,
+            concurrency INTEGER,
+            total_cues INTEGER,
+            completed_cues INTEGER,
+            total_batches INTEGER,
+            completed_batches INTEGER,
+            cached_batches INTEGER,
+            percent REAL,
+            elapsed_ms INTEGER,
+            message TEXT,
+            error TEXT,
+            translations_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+init_db()
+
+
+def get_model_registry():
+    agy_ok = os.path.exists(AGY_PATH) and os.access(AGY_PATH, os.X_OK)
+    codex_ok = os.path.exists(CODEX_PATH) and os.access(CODEX_PATH, os.X_OK)
+    
+    agy_status = "ok" if agy_ok else "not_installed"
+    codex_status = "ok" if codex_ok else "not_installed"
+    
+    return {
+        "default": "gemini-3.8-flash-low",
+        "models": [
+            {
+                "id": "gemini-3.8-flash-low",
+                "name": "Gemini 3.8 Flash (Low · 极速省流)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "默认推荐 · 极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
+            },
+            {
+                "id": "gemini-3.8-flash-medium",
+                "name": "Gemini 3.8 Flash (Medium · 均衡推荐)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "均衡速度与上下文连贯性"
+            },
+            {
+                "id": "gemini-3.8-flash-high",
+                "name": "Gemini 3.8 Flash (High · 深度推理)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "高质量上下文推理，适合复杂剧情台词"
+            },
+            {
+                "id": "gemini-4-argon-low",
+                "name": "Gemini 4 Argon (Low · 旗舰精翻)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
+            },
+            {
+                "id": "gemini-4-argon-high",
+                "name": "Gemini 4 Argon (High · 旗舰至臻)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "旗舰至臻画质级台词翻译"
+            },
+            {
+                "id": "claude-sonnet-5-5-low",
+                "name": "Claude Sonnet 5.5 (Low)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
+            },
+            {
+                "id": "claude-sonnet-5-5-high",
+                "name": "Claude Sonnet 5.5 (High)",
+                "engine": "agy",
+                "status": agy_status,
+                "description": "通过 agy 调用 Claude Sonnet 5.5 深度推理"
+            },
+            {
+                "id": "gpt-6-astra",
+                "name": "GPT-6 Astra (OpenAI Codex)",
+                "engine": "codex",
+                "status": codex_status,
+                "description": "通过 Codex CLI 调用，走独立 OpenAI 配额池"
+            }
+        ]
+    }
+
+
+def compute_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_cues_sha256(cues) -> str:
+    simplified = [{"id": c.get("id", ""), "text": c.get("text", "")} for c in cues]
+    serialized = json.dumps(simplified, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_holder: dict = None):
+    schema = {
+        "type": "object",
+        "properties": {
+            "translations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["id", "text"]
+                }
+            }
+        },
+        "required": ["translations"]
+    }
+    cmd = [
+        AGY_PATH,
+        "-p", prompt,
+        "--model", model,
+        "--output-format", "json",
+        "--json-schema", json.dumps(schema),
+        "--dangerously-skip-permissions"
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+    if proc_holder is not None:
+        proc_holder["proc"] = proc
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise TimeoutError(f"agy translation timed out after {timeout}s")
+    finally:
+        if proc_holder is not None:
+            proc_holder["proc"] = None
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"agy exited with code {proc.returncode}: {stderr}")
+    
+    try:
+        data = json.loads(stdout)
+    except Exception as e:
+        raise ValueError(f"Failed to parse agy stdout JSON: {e}\nRaw output: {stdout[:500]}")
+    
+    if "structured_output" in data and isinstance(data["structured_output"], dict):
+        return data["structured_output"].get("translations", [])
+    if "response" in data and isinstance(data["response"], str):
+        try:
+            resp_obj = json.loads(data["response"])
+            if isinstance(resp_obj, dict) and "translations" in resp_obj:
+                return resp_obj["translations"]
+        except Exception:
+            pass
+    raise ValueError(f"Unable to extract translations from agy response: {stdout[:500]}")
+
+
+def call_codex_translation(prompt: str, timeout: int = 180, proc_holder: dict = None):
+    import tempfile
+    schema = {
+        "type": "object",
+        "properties": {
+            "translations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["id", "text"]
+                }
+            }
+        },
+        "required": ["translations"]
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as sf:
+        sf.write(json.dumps(schema))
+        schema_file = sf.name
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as of:
+        out_file = of.name
+    
+    cmd = [
+        CODEX_PATH,
+        "exec",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--output-schema", schema_file,
+        "-o", out_file,
+        prompt
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+        if proc_holder is not None:
+            proc_holder["proc"] = proc
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise TimeoutError(f"codex translation timed out after {timeout}s")
+        finally:
+            if proc_holder is not None:
+                proc_holder["proc"] = None
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"codex exited with code {proc.returncode}: {stderr}")
+
+        with open(out_file, "r", encoding="utf-8") as f:
+            content = f.read()
+        data = json.loads(content)
+        if isinstance(data, dict) and "translations" in data:
+            return data["translations"]
+        raise ValueError(f"Unexpected codex output format: {content[:300]}")
+    finally:
+        for fpath in (schema_file, out_file):
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+
+
+def execute_translation_engine(prompt: str, model: str, proc_holder: dict = None):
+    if model == "gpt-6-astra":
+        return call_codex_translation(prompt, proc_holder=proc_holder)
+    else:
+        return call_agy_translation(prompt, model=model, proc_holder=proc_holder)
+
+
+def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model: str, proc_holder: dict = None, cancel_check=None):
+    if not cues:
+        return []
+    
+    if cancel_check and cancel_check():
+        raise InterruptedError("Job cancelled before translation started")
+
+    # Check cue_item_cache for exact hits first
+    conn = get_db_connection()
+    cached_map = {}
+    try:
+        cur = conn.cursor()
+        for cue in cues:
+            thash = compute_sha256(cue.get("text", ""))
+            cur.execute(
+                "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
+                (thash, source_lang, target_lang, model)
+            )
+            row = cur.fetchone()
+            if row and row["translated_text"] is not None:
+                cached_map[cue["id"]] = row["translated_text"]
+    finally:
+        conn.close()
+
+    uncached_cues = [c for c in cues if c["id"] not in cached_map]
+    
+    if not uncached_cues:
+        logger.info(f"All {len(cues)} cues in batch resolved from item cache")
+        return [{"id": c["id"], "text": cached_map[c["id"]]} for c in cues]
+
+    input_cues_payload = [{"id": c["id"], "text": c.get("text", "")} for c in uncached_cues]
+    
+    prompt = f"""请翻译以下 cues 数组，从 {source_lang} 翻译成适合影视字幕的自然、简洁、符合口语习惯的 {target_lang}。
+
+严格遵守规范：
+1. 只翻译 cues 的 text 字段，保留所有 id；严禁合并、拆分、删除、调换或新增字幕。
+2. 结合前后字幕上下文判断人物、称谓、语气、专业词汇，使译名保持前后一致。
+3. 保留换行的语义，尽量符合影视中文字幕的阅读长度与节奏。必要时可自然调整句内断行，但绝不能跨 cue 合并。
+4. 括号内的声音说明、音乐、画外音提示等 CC 内容一并自然翻译（例如：（プロペラの音）-> （螺旋桨声））。
+5. 输出 translations 的项目数量必须与输入的 cues 完全一致（共 {len(uncached_cues)} 条），且保持完全相同的原始 id 与顺序。
+
+输入 cues:
+{json.dumps(input_cues_payload, ensure_ascii=False)}
+"""
+
+    logger.info(f"Invoking {model} for {len(uncached_cues)} cues...")
+    raw_translations = execute_translation_engine(prompt, model, proc_holder=proc_holder)
+
+    result_map = dict(cached_map)
+    for item in raw_translations:
+        if isinstance(item, dict) and "id" in item and "text" in item:
+            result_map[item["id"]] = str(item["text"])
+
+    # ID Strict Alignment Check & Self-Healing
+    missing_cues = [c for c in uncached_cues if c["id"] not in result_map or not str(result_map[c["id"]]).strip()]
+    if missing_cues:
+        logger.warning(f"Self-healing triggered: {len(missing_cues)} missing/empty cues in batch output: {[c['id'] for c in missing_cues[:5]]}")
+        if not (cancel_check and cancel_check()):
+            heal_payload = []
+            for mc in missing_cues:
+                heal_payload.append({"id": mc["id"], "text": mc.get("text", "")})
+            heal_prompt = f"""注意：前次翻译返回缺失了以下几条字幕，请精准补全这 {len(heal_payload)} 条字幕的 {target_lang} 译文。
+严格遵守：只翻译 text 字段，保留原始 id，不得遗漏任何一条。
+
+缺失的 cues:
+{json.dumps(heal_payload, ensure_ascii=False)}
+"""
+            try:
+                healed = execute_translation_engine(heal_prompt, model, proc_holder=proc_holder)
+                for item in healed:
+                    if isinstance(item, dict) and "id" in item and "text" in item:
+                        result_map[item["id"]] = str(item["text"])
+            except Exception as e:
+                logger.error(f"Self-healing retry failed: {e}")
+
+    # Final guarantee: ensure every cue in input has a translation
+    final_translations = []
+    items_to_cache = []
+    for c in cues:
+        cid = c["id"]
+        ctext = c.get("text", "")
+        if cid in result_map and result_map[cid].strip():
+            trans_text = result_map[cid]
+        else:
+            # Fallback to original text to preserve array structure
+            trans_text = ctext
+            logger.warning(f"Fallback to original text for missing cue id {cid}")
+        final_translations.append({"id": cid, "text": trans_text})
+        items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, model, trans_text))
+
+    # Persist newly translated items into cue_item_cache
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.executemany("""
+            INSERT OR REPLACE INTO cue_item_cache (text_hash, source_lang, target_lang, model, translated_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, items_to_cache)
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to update cue_item_cache: {e}")
+    finally:
+        conn.close()
+
+    return final_translations
+
+
+class Job:
+    def __init__(self, job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues):
+        self.id = job_id
+        self.video_id = video_id
+        self.source_fingerprint = source_fingerprint
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.model = model
+        self.batch_size = max(50, min(250, batch_size))
+        self.concurrency = max(1, min(3, concurrency))
+        self.cues = cues
+        self.total_cues = len(cues)
+        
+        # Partition into batches
+        self.batches = []
+        for i in range(0, self.total_cues, self.batch_size):
+            b_cues = cues[i:i + self.batch_size]
+            b_index = len(self.batches) + 1
+            b_sha = compute_cues_sha256(b_cues)
+            self.batches.append({
+                "index": b_index,
+                "cues": b_cues,
+                "sha256": b_sha,
+                "completed": False,
+                "cached": False,
+                "translations": None
+            })
+        self.total_batches = len(self.batches)
+        self.completed_batches = 0
+        self.completed_cues = 0
+        self.cached_batches = 0
+        self.status = "queued"
+        self.percent = 0.0
+        self.elapsed_ms = 0
+        self.start_time = None
+        self.message = "任务已创建"
+        self.error = None
+        self.cancel_requested = threading.Event()
+        self.active_procs = []
+        self.lock = threading.Lock()
+        self.all_translations = None
+
+    def to_progress_dict(self):
+        with self.lock:
+            elapsed = self.elapsed_ms
+            if self.start_time and self.status in ("running", "queued"):
+                elapsed = int((time.time() - self.start_time) * 1000)
+            return {
+                "completedBatches": self.completed_batches,
+                "totalBatches": self.total_batches,
+                "completedCues": self.completed_cues,
+                "totalCues": self.total_cues,
+                "cachedBatches": self.cached_batches,
+                "percent": round(self.percent, 1),
+                "elapsedMs": elapsed,
+                "message": self.message
+            }
+
+    def cancel(self):
+        with self.lock:
+            self.cancel_requested.set()
+            self.status = "cancelled"
+            self.message = "任务已由用户取消"
+            for p in list(self.active_procs):
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            self.active_procs.clear()
+        self.persist_to_db()
+
+    def persist_to_db(self):
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            trans_json = json.dumps(self.all_translations, ensure_ascii=False) if self.all_translations else None
+            prog = self.to_progress_dict()
+            cur.execute("""
+                INSERT OR REPLACE INTO jobs (
+                    job_id, video_id, source_fingerprint, source_lang, target_lang, model,
+                    status, batch_size, concurrency, total_cues, completed_cues,
+                    total_batches, completed_batches, cached_batches, percent, elapsed_ms,
+                    message, error, translations_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, (
+                self.id, self.video_id, self.source_fingerprint, self.source_lang, self.target_lang, self.model,
+                self.status, self.batch_size, self.concurrency, self.total_cues, prog["completedCues"],
+                self.total_batches, prog["completedBatches"], prog["cachedBatches"], prog["percent"], prog["elapsedMs"],
+                prog["message"], self.error, trans_json
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to persist job {self.id} to DB: {e}")
+        finally:
+            conn.close()
+
+
+class JobManager:
+    def __init__(self):
+        self.jobs = {}
+        self.lock = threading.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=6)
+
+    def find_active_job(self, source_fingerprint: str, target_lang: str, model: str):
+        with self.lock:
+            for j in self.jobs.values():
+                if (j.source_fingerprint == source_fingerprint and 
+                    j.target_lang == target_lang and 
+                    j.model == model and 
+                    j.status in ("queued", "running")):
+                    return j
+        return None
+
+    def get_job(self, job_id: str):
+        with self.lock:
+            if job_id in self.jobs:
+                return self.jobs[job_id]
+        
+        # Check SQLite DB
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,))
+            row = cur.fetchone()
+            if row:
+                trans = json.loads(row["translations_json"]) if row["translations_json"] else None
+                # Create lightweight restored job
+                j = Job(
+                    row["job_id"], row["video_id"], row["source_fingerprint"],
+                    row["source_lang"], row["target_lang"], row["model"],
+                    row["batch_size"], row["concurrency"], []
+                )
+                j.status = row["status"]
+                j.total_cues = row["total_cues"]
+                j.completed_cues = row["completed_cues"]
+                j.total_batches = row["total_batches"]
+                j.completed_batches = row["completed_batches"]
+                j.cached_batches = row["cached_batches"]
+                j.percent = row["percent"]
+                j.elapsed_ms = row["elapsed_ms"]
+                j.message = row["message"]
+                j.error = row["error"]
+                j.all_translations = trans
+                return j
+        finally:
+            conn.close()
+        return None
+
+    def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues):
+        # 1. Deduplication check
+        existing = self.find_active_job(source_fingerprint, target_lang, model)
+        if existing:
+            logger.info(f"Reusing existing active job {existing.id} for fingerprint {source_fingerprint[:12]}...")
+            return existing
+
+        job_id = f"job_{secrets.token_hex(8)}"
+        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues)
+
+        # 2. Check batch cache
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            all_cached = True
+            for b in job.batches:
+                cur.execute("""
+                    SELECT translations_json FROM batch_cache
+                    WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                """, (job.source_fingerprint, job.target_lang, job.model, b["index"], b["sha256"]))
+                row = cur.fetchone()
+                if row and row["translations_json"]:
+                    b["translations"] = json.loads(row["translations_json"])
+                    b["completed"] = True
+                    b["cached"] = True
+                    job.completed_batches += 1
+                    job.cached_batches += 1
+                    job.completed_cues += len(b["cues"])
+                else:
+                    all_cached = False
+        finally:
+            conn.close()
+
+        with self.lock:
+            self.jobs[job.id] = job
+
+        if all_cached:
+            logger.info(f"Job {job.id}: 100% batches hit SQLite cache. Completed instantly!")
+            job.status = "completed"
+            job.percent = 100.0
+            job.message = f"翻译完成（共 {job.total_cues} 条，全部命中缓存）"
+            job.all_translations = []
+            for b in job.batches:
+                job.all_translations.extend(b["translations"])
+            job.persist_to_db()
+            return job
+
+        job.status = "running"
+        job.start_time = time.time()
+        job.percent = (job.completed_cues / job.total_cues * 100) if job.total_cues > 0 else 0.0
+        job.message = f"正在翻译第 {job.completed_batches + 1}/{job.total_batches} 批 ({job.completed_cues}/{job.total_cues} 条)..."
+        job.persist_to_db()
+
+        # Dispatch background processor
+        self.executor.submit(self._run_job, job)
+        return job
+
+    def _run_job(self, job: Job):
+        logger.info(f"Starting execution of job {job.id} (total {job.total_batches} batches, concurrency {job.concurrency})")
+        uncached_batches = [b for b in job.batches if not b["completed"]]
+        
+        # Controlled worker pool with job.concurrency
+        worker_pool = ThreadPoolExecutor(max_workers=job.concurrency)
+        futures = []
+
+        def process_batch(b):
+            if job.cancel_requested.is_set():
+                return
+            proc_holder = {"proc": None}
+            
+            def on_proc_register(p):
+                with job.lock:
+                    if p:
+                        job.active_procs.append(p)
+                    else:
+                        if proc_holder.get("proc") in job.active_procs:
+                            job.active_procs.remove(proc_holder["proc"])
+
+            try:
+                trans = translate_cues_with_alignment(
+                    b["cues"],
+                    source_lang=job.source_lang,
+                    target_lang=job.target_lang,
+                    model=job.model,
+                    proc_holder=proc_holder,
+                    cancel_check=lambda: job.cancel_requested.is_set()
+                )
+                if job.cancel_requested.is_set():
+                    return
+                b["translations"] = trans
+                b["completed"] = True
+
+                # Persist batch cache to SQLite
+                conn = get_db_connection()
+                try:
+                    cur = conn.cursor()
+                    cur.execute("""
+                        INSERT OR REPLACE INTO batch_cache
+                        (source_fingerprint, target_lang, model, batch_index, batch_cues_sha256, cue_count, translations_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        job.source_fingerprint, job.target_lang, job.model,
+                        b["index"], b["sha256"], len(b["cues"]),
+                        json.dumps(trans, ensure_ascii=False)
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    logger.warning(f"Failed to save batch cache for batch {b['index']}: {e}")
+                finally:
+                    conn.close()
+
+                with job.lock:
+                    job.completed_batches += 1
+                    job.completed_cues += len(b["cues"])
+                    job.percent = (job.completed_cues / job.total_cues * 100) if job.total_cues > 0 else 0.0
+                    job.elapsed_ms = int((time.time() - job.start_time) * 1000)
+                    job.message = f"正在翻译第 {min(job.completed_batches + 1, job.total_batches)}/{job.total_batches} 批 ({job.completed_cues}/{job.total_cues} 条)..."
+                job.persist_to_db()
+            except Exception as e:
+                logger.error(f"Error translating batch {b['index']} for job {job.id}: {e}", exc_info=True)
+                with job.lock:
+                    job.error = str(e)
+                raise e
+
+        try:
+            for b in uncached_batches:
+                if job.cancel_requested.is_set():
+                    break
+                f = worker_pool.submit(process_batch, b)
+                futures.append(f)
+
+            for f in futures:
+                try:
+                    f.result()
+                except Exception as e:
+                    if not job.cancel_requested.is_set():
+                        with job.lock:
+                            job.status = "failed"
+                            job.message = f"翻译发生异常: {e}"
+                        job.persist_to_db()
+                        worker_pool.shutdown(wait=False, cancel_futures=True)
+                        return
+
+            if job.cancel_requested.is_set():
+                with job.lock:
+                    job.status = "cancelled"
+                    job.message = "任务已取消"
+                job.persist_to_db()
+                return
+
+            # Combine all translations in exact batch order
+            with job.lock:
+                job.all_translations = []
+                for b in job.batches:
+                    if b["translations"]:
+                        job.all_translations.extend(b["translations"])
+                job.status = "completed"
+                job.percent = 100.0
+                job.elapsed_ms = int((time.time() - job.start_time) * 1000)
+                job.message = f"翻译完成（共 {job.total_cues} 条）"
+            job.persist_to_db()
+            logger.info(f"Job {job.id} completed successfully in {job.elapsed_ms / 1000:.1f}s")
+        finally:
+            worker_pool.shutdown(wait=False)
+
+
+JOB_MANAGER = JobManager()
+
+
+def is_allowed_origin(origin: str) -> bool:
+    if not origin:
+        return False
+    if origin in (
+        "https://www.netflix.com",
+        "https://remote.drycola.com",
+        "https://faye.tailfb6ec.ts.net",
+    ):
+        return True
+    if origin.startswith("chrome-extension://") or origin.startswith("safari-web-extension://"):
+        return True
+    if re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin):
+        return True
+    return False
+
+
+class CueRequestHandler(BaseHTTPRequestHandler):
+    server_version = "CueTranslationAPI/1.0.0"
+
+    def _send_cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        if is_allowed_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        else:
+            self.send_header("Access-Control-Allow-Origin", "https://www.netflix.com")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cue-Token, X-Requested-With")
+        self.send_header("Access-Control-Allow-Credentials", "true")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def _send_json(self, status_code: int, data: dict):
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def _normalize_path(self, raw_path: str):
+        parsed = urlparse(raw_path)
+        path = parsed.path
+        if path.startswith("/cue-api/"):
+            path = path[len("/cue-api"):]
+        elif path == "/cue-api":
+            path = "/"
+        return path, parse_qs(parsed.query)
+
+    def _check_auth(self, normalized_path: str, query_params: dict) -> bool:
+        if normalized_path in ("/v1/health", "/health"):
+            return True
+
+        # Check loopback bypass: client IP is 127.0.0.1 and no external X-Forwarded-For header
+        client_ip = self.client_address[0]
+        x_forwarded = self.headers.get("X-Forwarded-For")
+        if client_ip in ("127.0.0.1", "::1") and not x_forwarded:
+            # Local loopback bypass allowed
+            return True
+
+        # Token checks
+        token_hdr = self.headers.get("X-Cue-Token")
+        if token_hdr and token_hdr.strip() == ACTIVE_TOKEN:
+            return True
+
+        auth_hdr = self.headers.get("Authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            bearer_tok = auth_hdr[7:].strip()
+            if bearer_tok == ACTIVE_TOKEN:
+                return True
+
+        token_query = query_params.get("token", [None])[0]
+        if token_query and token_query.strip() == ACTIVE_TOKEN:
+            return True
+
+        return False
+
+    def do_GET(self):
+        normalized_path, query_params = self._normalize_path(self.path)
+
+        if not self._check_auth(normalized_path, query_params):
+            self._send_json(401, {"error": "Unauthorized: invalid or missing API token"})
+            return
+
+        if normalized_path in ("/v1/health", "/health"):
+            self._send_json(200, {
+                "status": "ok",
+                "service": "cue-translation-api",
+                "version": "1.0.0",
+                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "port": PORT
+            })
+            return
+
+        if normalized_path == "/v1/models":
+            self._send_json(200, get_model_registry())
+            return
+
+        # GET /v1/jobs/{job_id}
+        m = re.match(r"^/v1/jobs/([^/?#]+)$", normalized_path)
+        if m:
+            job_id = m.group(1)
+            job = JOB_MANAGER.get_job(job_id)
+            if not job:
+                self._send_json(404, {"error": f"Job {job_id} not found"})
+                return
+
+            include_partial = query_params.get("include_partial", ["0"])[0] == "1"
+
+            if job.status == "completed":
+                resp = {
+                    "schema": "cue-translation-v1",
+                    "jobId": job.id,
+                    "status": "completed",
+                    "videoId": job.video_id,
+                    "sourceFingerprint": job.source_fingerprint,
+                    "sourceLanguage": job.source_lang,
+                    "targetLanguage": job.target_lang,
+                    "model": job.model,
+                    "progress": job.to_progress_dict(),
+                    "translations": job.all_translations or []
+                }
+                self._send_json(200, resp)
+                return
+            else:
+                resp = {
+                    "jobId": job.id,
+                    "status": job.status,
+                    "videoId": job.video_id,
+                    "sourceFingerprint": job.source_fingerprint,
+                    "sourceLanguage": job.source_lang,
+                    "targetLanguage": job.target_lang,
+                    "model": job.model,
+                    "progress": job.to_progress_dict()
+                }
+                if job.error:
+                    resp["error"] = job.error
+                if include_partial:
+                    partial_trans = []
+                    for b in job.batches:
+                        if b.get("translations"):
+                            partial_trans.extend(b["translations"])
+                    resp["translations"] = partial_trans
+                self._send_json(200, resp)
+                return
+
+        self._send_json(404, {"error": f"Unknown endpoint: {self.path}"})
+
+    def do_POST(self):
+        normalized_path, query_params = self._normalize_path(self.path)
+
+        if not self._check_auth(normalized_path, query_params):
+            self._send_json(401, {"error": "Unauthorized: invalid or missing API token"})
+            return
+
+        content_len = int(self.headers.get("Content-Length", 0))
+        if content_len == 0:
+            req_body = {}
+        else:
+            try:
+                raw_data = self.rfile.read(content_len).decode("utf-8")
+                req_body = json.loads(raw_data)
+            except Exception as e:
+                self._send_json(400, {"error": f"Invalid JSON body: {e}"})
+                return
+
+        # POST /v1/jobs
+        if normalized_path == "/v1/jobs":
+            cues = req_body.get("cues", [])
+            if not isinstance(cues, list) or len(cues) == 0:
+                self._send_json(400, {"error": "Missing or empty 'cues' array"})
+                return
+
+            video_id = str(req_body.get("videoId", "unknown"))
+            source_lang = str(req_body.get("sourceLanguage", "ja"))
+            target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
+            model = str(req_body.get("model", "gemini-3.8-flash-low"))
+            batch_size = int(req_body.get("batchSize", 180))
+            concurrency = int(req_body.get("concurrency", 2))
+            
+            source_fingerprint = req_body.get("sourceFingerprint")
+            if not source_fingerprint:
+                source_fingerprint = compute_cues_sha256(cues)
+
+            job = JOB_MANAGER.create_job(
+                video_id=video_id,
+                source_fingerprint=source_fingerprint,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                model=model,
+                batch_size=batch_size,
+                concurrency=concurrency,
+                cues=cues
+            )
+
+            status_code = 200 if job.status == "completed" else 201
+            resp = {
+                "jobId": job.id,
+                "status": job.status,
+                "videoId": job.video_id,
+                "sourceFingerprint": job.source_fingerprint,
+                "sourceLanguage": job.source_lang,
+                "targetLanguage": job.target_lang,
+                "model": job.model,
+                "progress": job.to_progress_dict()
+            }
+            if job.status == "completed":
+                resp["schema"] = "cue-translation-v1"
+                resp["translations"] = job.all_translations or []
+            self._send_json(status_code, resp)
+            return
+
+        # POST /v1/jobs/{job_id}/cancel
+        m_cancel = re.match(r"^/v1/jobs/([^/?#]+)/cancel$", normalized_path)
+        if m_cancel:
+            job_id = m_cancel.group(1)
+            job = JOB_MANAGER.get_job(job_id)
+            if not job:
+                self._send_json(404, {"error": f"Job {job_id} not found"})
+                return
+            job.cancel()
+            self._send_json(200, {
+                "jobId": job.id,
+                "status": "cancelled",
+                "message": "任务已取消",
+                "progress": job.to_progress_dict()
+            })
+            return
+
+        # POST /v1/translate-batch (Synchronous single-batch endpoint)
+        if normalized_path == "/v1/translate-batch":
+            cues = req_body.get("cues", [])
+            if not isinstance(cues, list) or len(cues) == 0:
+                self._send_json(400, {"error": "Missing or empty 'cues' array"})
+                return
+
+            video_id = str(req_body.get("videoId", "unknown"))
+            source_lang = str(req_body.get("sourceLanguage", "ja"))
+            target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
+            model = str(req_body.get("model", "gemini-3.8-flash-low"))
+            batch_info = req_body.get("batch", {"index": 1, "total": 1})
+            
+            source_fingerprint = req_body.get("sourceFingerprint")
+            if not source_fingerprint:
+                source_fingerprint = compute_cues_sha256(cues)
+
+            batch_sha = compute_cues_sha256(cues)
+            batch_index = int(batch_info.get("index", 1))
+
+            # Check batch cache
+            conn = get_db_connection()
+            cached_trans = None
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT translations_json FROM batch_cache
+                    WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                """, (source_fingerprint, target_lang, model, batch_index, batch_sha))
+                row = cur.fetchone()
+                if row and row["translations_json"]:
+                    cached_trans = json.loads(row["translations_json"])
+            finally:
+                conn.close()
+
+            if cached_trans:
+                translations = cached_trans
+            else:
+                try:
+                    translations = translate_cues_with_alignment(
+                        cues,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        model=model
+                    )
+                    # Save batch cache
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute("""
+                            INSERT OR REPLACE INTO batch_cache
+                            (source_fingerprint, target_lang, model, batch_index, batch_cues_sha256, cue_count, translations_json)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            source_fingerprint, target_lang, model,
+                            batch_index, batch_sha, len(cues),
+                            json.dumps(translations, ensure_ascii=False)
+                        ))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                except Exception as e:
+                    logger.error(f"Failed in translate-batch: {e}", exc_info=True)
+                    self._send_json(500, {"error": f"Translation failed: {e}"})
+                    return
+
+            resp = {
+                "schema": "cue-translation-v1",
+                "videoId": video_id,
+                "sourceFingerprint": source_fingerprint,
+                "sourceLanguage": source_lang,
+                "targetLanguage": target_lang,
+                "batch": batch_info,
+                "translations": translations
+            }
+            self._send_json(200, resp)
+            return
+
+        self._send_json(404, {"error": f"Unknown endpoint: {self.path}"})
+
+    def log_message(self, format, *args):
+        # Override to use standard logging
+        logger.debug("%s - - [%s] %s" % (self.client_address[0], self.log_date_time_string(), format % args))
+
+
+def main():
+    logger.info(f"Starting Cue Dedicated AI Translation API on {HOST}:{PORT}")
+    logger.info(f"Active Token: {ACTIVE_TOKEN[:6]}...{ACTIVE_TOKEN[-4:]}")
+    logger.info(f"SQLite DB: {DB_PATH}")
+    server = ThreadingHTTPServer((HOST, PORT), CueRequestHandler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Server interrupted, shutting down...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
