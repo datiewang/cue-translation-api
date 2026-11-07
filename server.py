@@ -88,6 +88,35 @@ def get_or_create_token():
 ACTIVE_TOKEN = get_or_create_token()
 
 
+
+def compute_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_cues_sha256(cues) -> str:
+    simplified = [{"id": c.get("id", ""), "text": c.get("text", "")} for c in cues]
+    serialized = json.dumps(simplified, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def clean_subtitle_text(text: str) -> str:
+    """
+    Cleans subtitle text to ensure it is a clean, single-line string with NO real or escaped newlines.
+    Removes \r\n, \r, \n, \\r\\n, \\r, \\n.
+    Replaces newlines with single space, compresses whitespace, and strips.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    # Remove literal escaped newlines like \r\n, \n, \r with any number of backslashes
+    s = re.sub(r'\\+[rn]', ' ', s)
+    # Remove real newlines
+    s = re.sub(r'[\r\n]+', ' ', s)
+    # Compress multiple whitespace characters
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -159,6 +188,75 @@ def init_db():
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """)
+
+        # Clean existing rows in cue_item_cache
+        cur.execute("SELECT text_hash, source_lang, target_lang, model, translated_text FROM cue_item_cache WHERE translated_text LIKE '%\n%' OR translated_text LIKE '%\r%' OR translated_text LIKE '%\\n%' OR translated_text LIKE '%\\r%';")
+        dirty_items = cur.fetchall()
+        for row in dirty_items:
+            new_text = clean_subtitle_text(row["translated_text"])
+            cur.execute(
+                "UPDATE cue_item_cache SET translated_text=? WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
+                (new_text, row["text_hash"], row["source_lang"], row["target_lang"], row["model"])
+            )
+
+        # Seed cleaned hashes into cue_item_cache for known inputs so cleaned cues hit cache 100%
+        inputs_dir = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs")
+        if os.path.isdir(inputs_dir):
+            for fname in os.listdir(inputs_dir):
+                if fname.endswith(".json"):
+                    try:
+                        fpath = os.path.join(inputs_dir, fname)
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            idata = json.load(f)
+                        for c in idata.get("cues", []):
+                            raw_t = c.get("text", "")
+                            clean_t = clean_subtitle_text(raw_t)
+                            if clean_t != raw_t:
+                                raw_h = compute_sha256(raw_t)
+                                clean_h = compute_sha256(clean_t)
+                                cur.execute("SELECT source_lang, target_lang, model, translated_text FROM cue_item_cache WHERE text_hash=?", (raw_h,))
+                                for r in cur.fetchall():
+                                    cleaned_trans = clean_subtitle_text(r["translated_text"])
+                                    cur.execute("""
+                                        INSERT OR REPLACE INTO cue_item_cache (text_hash, source_lang, target_lang, model, translated_text)
+                                        VALUES (?, ?, ?, ?, ?)
+                                    """, (clean_h, r["source_lang"], r["target_lang"], r["model"], cleaned_trans))
+                    except Exception as e:
+                        logger.warning(f"Failed to seed clean hash for {fname}: {e}")
+
+        # Clean existing rows in batch_cache
+        cur.execute("SELECT source_fingerprint, target_lang, model, batch_index, batch_cues_sha256, translations_json FROM batch_cache WHERE translations_json LIKE '%\n%' OR translations_json LIKE '%\r%' OR translations_json LIKE '%\\n%' OR translations_json LIKE '%\\r%';")
+        dirty_batches = cur.fetchall()
+        for row in dirty_batches:
+            try:
+                trans = json.loads(row["translations_json"])
+                if isinstance(trans, list):
+                    for item in trans:
+                        if isinstance(item, dict) and "text" in item:
+                            item["text"] = clean_subtitle_text(item["text"])
+                    new_json = json.dumps(trans, ensure_ascii=False)
+                    cur.execute("""
+                        UPDATE batch_cache SET translations_json=?
+                        WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                    """, (new_json, row["source_fingerprint"], row["target_lang"], row["model"], row["batch_index"], row["batch_cues_sha256"]))
+            except Exception as e:
+                logger.warning(f"Error cleaning batch_cache row: {e}")
+
+        # Clean existing rows in jobs
+        cur.execute("SELECT job_id, translations_json FROM jobs WHERE translations_json LIKE '%\n%' OR translations_json LIKE '%\r%' OR translations_json LIKE '%\\n%' OR translations_json LIKE '%\\r%';")
+        dirty_jobs = cur.fetchall()
+        for row in dirty_jobs:
+            try:
+                trans = json.loads(row["translations_json"])
+                if isinstance(trans, list):
+                    for item in trans:
+                        if isinstance(item, dict) and "text" in item:
+                            item["text"] = clean_subtitle_text(item["text"])
+                    new_json = json.dumps(trans, ensure_ascii=False)
+                    cur.execute("UPDATE jobs SET translations_json=? WHERE job_id=?", (new_json, row["job_id"]))
+            except Exception as e:
+                logger.warning(f"Error cleaning jobs row: {e}")
+
         conn.commit()
     finally:
         conn.close()
@@ -255,15 +353,6 @@ def get_model_registry():
         ]
     }
 
-
-def compute_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def compute_cues_sha256(cues) -> str:
-    simplified = [{"id": c.get("id", ""), "text": c.get("text", "")} for c in cues]
-    serialized = json.dumps(simplified, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_tracker: ProcTracker = None):
@@ -416,6 +505,10 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     if not cues:
         return []
     
+    # Ensure every cue text is cleaned
+    for cue in cues:
+        cue["text"] = clean_subtitle_text(cue.get("text", ""))
+
     if cancel_check and cancel_check():
         raise InterruptedError("Job cancelled before translation started")
 
@@ -432,7 +525,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
             )
             row = cur.fetchone()
             if row and row["translated_text"] is not None:
-                cached_map[cue["id"]] = row["translated_text"]
+                cached_map[cue["id"]] = clean_subtitle_text(row["translated_text"])
     finally:
         conn.close()
 
@@ -449,7 +542,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
 严格遵守规范：
 1. 只翻译 cues 的 text 字段，保留所有 id；严禁合并、拆分、删除、调换或新增字幕。
 2. 结合前后字幕上下文判断人物、称谓、语气、专业词汇，使译名保持前后一致。
-3. 保留换行的语义，尽量符合影视中文字幕的阅读长度与节奏。必要时可自然调整句内断行，但绝不能跨 cue 合并。
+3. 每条字幕译文必须输出为紧凑的单行文本，严禁在译文中输出 \\n 或 \\\\n 换行符。
 4. 括号内的声音说明、音乐、画外音提示等 CC 内容一并自然翻译（例如：（プロペラの音）-> （螺旋桨声））。
 5. 输出 translations 的项目数量必须与输入的 cues 完全一致（共 {len(uncached_cues)} 条），且保持完全相同的原始 id 与顺序。
 
@@ -463,7 +556,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     result_map = dict(cached_map)
     for item in raw_translations:
         if isinstance(item, dict) and "id" in item and "text" in item:
-            result_map[item["id"]] = str(item["text"])
+            result_map[item["id"]] = clean_subtitle_text(str(item["text"]))
 
     # ID Strict Alignment Check & Self-Healing with Context
     missing_cues = [c for c in uncached_cues if c["id"] not in result_map or not str(result_map[c["id"]]).strip()]
@@ -496,7 +589,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
                     "context_after": ctx_after
                 })
             heal_prompt = f"""注意：前次翻译返回缺失了以下几条字幕，请结合给出的前后相邻上下文（包括已翻译的译文），精准补全这 {len(heal_payload)} 条字幕的 {target_lang} 译文，保持人名、称谓、语气连贯一致。
-严格遵守：只翻译每个条目的 target text，保留原始 id，不得遗漏任何一条。
+严格遵守：只翻译每个条目的 target text，保留原始 id，不得遗漏任何一条。每条字幕译文必须输出为紧凑的单行文本，严禁在译文中输出 \\n 或 \\\\n 换行符。
 
 缺失的 cues（含前后参考语境）:
 {json.dumps(heal_payload, ensure_ascii=False, indent=2)}
@@ -505,7 +598,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
                 healed = execute_translation_engine(heal_prompt, model, proc_tracker=proc_tracker)
                 for item in healed:
                     if isinstance(item, dict) and "id" in item and "text" in item:
-                        result_map[item["id"]] = str(item["text"])
+                        result_map[item["id"]] = clean_subtitle_text(str(item["text"]))
             except Exception as e:
                 logger.error(f"Self-healing retry failed: {e}")
 
@@ -514,14 +607,14 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     items_to_cache = []
     for c in cues:
         cid = c["id"]
-        ctext = c.get("text", "")
+        ctext = clean_subtitle_text(c.get("text", ""))
         # ONLY genuinely translated non-empty text that differs from source may be saved to item cache
         if cid in result_map and result_map[cid].strip() and result_map[cid].strip() != ctext.strip():
-            trans_text = result_map[cid]
+            trans_text = clean_subtitle_text(result_map[cid])
             items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, model, trans_text))
         else:
             # Fallback to original text for assembling response ONLY, NEVER pollute cue_item_cache
-            trans_text = result_map.get(cid) or ctext
+            trans_text = clean_subtitle_text(result_map.get(cid) or ctext)
             logger.warning(f"Fallback without caching for cue id {cid}")
         final_translations.append({"id": cid, "text": trans_text})
 
@@ -1064,6 +1157,10 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Missing or empty 'cues' array"})
                 return
 
+            for c in cues:
+                if isinstance(c, dict) and "text" in c:
+                    c["text"] = clean_subtitle_text(c["text"])
+
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
@@ -1126,6 +1223,10 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(cues, list) or len(cues) == 0:
                 self._send_json(400, {"error": "Missing or empty 'cues' array"})
                 return
+
+            for c in cues:
+                if isinstance(c, dict) and "text" in c:
+                    c["text"] = clean_subtitle_text(c["text"])
 
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))

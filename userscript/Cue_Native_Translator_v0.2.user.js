@@ -2,7 +2,7 @@
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
 // @version      0.2.0
-// @description  Cue phase 2: Native Netflix subtitle capture, AI full-episode async batch translation (Gemini 3.8/4 / Claude / Codex), live progress bar, player injection & bilingual rendering, multi-format export.
+// @description  Cue phase 2/3: Native Netflix subtitle capture, AI full-episode async batch translation, Shadow DOM #caption rendering aligned with Cue v0.3.3, timing offset, font scaling, font family & weight customization, native style sampling, multi-format export.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
 // @inject-into  page
@@ -17,16 +17,31 @@
   window.__cueNativeTranslatorV02 = true;
 
   const VERSION = '0.2.0';
+  const ID = 'nf-subtitles-v3';
+  const PREFIX = 'nf-subtitles-v3:';
+  const STYLE_KEY = PREFIX + 'native-style';
+  const AUTO_HIDE_MS = 2800;
   const MAX_BYTES = 2 * 1024 * 1024;
   const MAX_TOTAL = 8 * 1024 * 1024;
   const MAX_ENTRIES = 64;
+
+  // Clean Subtitle Text Helper (Front-end guarantee: zero \n or \\n)
+  function cleanSubtitleText(text) {
+    return String(text || '')
+      .replace(/\\[rn]/g, ' ')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  // State
   const entries = [];
   const hashes = new Set();
   let totalBytes = 0;
   let watchId = '';
   let opened = false;
-  let activeTab = 'ai'; // 'ai' | 'raw' | 'settings'
-  let ui = null;
+  let activeTab = 'style'; // 'style' | 'ai' | 'raw' | 'settings'
+  let host = null;
   let shadow = null;
   let activeTrackId = '';
   let selectedEntryId = '';
@@ -34,14 +49,21 @@
   let requestMatches = 0;
   let captureErrors = 0;
 
+  // Subtitle & Style State
+  let offset = 0;
+  let fontScale = 1;
+  let nativeStyle = null;
+  let lastText = null;
+  let lastActivity = performance.now();
+  let hoveringUI = false;
+  let bilingualMode = false;
+
   // AI Job State
   let activeJobId = null;
   let pollIntervalTimer = null;
   let currentJobStatus = null; // job progress object
   let translatedResult = null; // completed translation payload
   let parsedCuesCache = null; // currently parsed cues from selected entry
-  let activeOverlay = null; // custom on-screen subtitle overlay
-  let bilingualMode = false;
 
   // Settings
   const DEFAULT_ENDPOINTS = [
@@ -49,6 +71,17 @@
     { label: 'Tailscale 直连', url: 'https://faye.tailfb6ec.ts.net/cue-api/v1' },
     { label: '本机回环 (18092)', url: 'http://127.0.0.1:18092/cue-api/v1' }
   ];
+
+  const FONT_FAMILY_MAP = {
+    'default': '',
+    'pingfang': '"PingFang SC", "Hiragino Sans GB", -apple-system, sans-serif',
+    'noto-sans': '"Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", sans-serif',
+    'songti': '"Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif',
+    'yuanti': '"Yuanti SC", "STYuanti", "Hiragino Maru Gothic ProN", "PingFang SC", sans-serif',
+    'kaiti': '"Kaiti SC", "STKaiti", "KaiTi", serif',
+    'heiti': '"Heiti SC", "STHeiti", "Microsoft YaHei", sans-serif',
+    'custom': ''
+  };
 
   function getApiEndpoint() {
     return localStorage.getItem('cue_api_endpoint') || DEFAULT_ENDPOINTS[0].url;
@@ -73,6 +106,31 @@
   }
   function setTargetLanguage(val) {
     localStorage.setItem('cue_target_lang', val);
+  }
+  function getFontFamilyChoice() {
+    return localStorage.getItem('cue_font_family_choice') || 'default';
+  }
+  function setFontFamilyChoice(val) {
+    localStorage.setItem('cue_font_family_choice', val);
+  }
+  function getCustomFontName() {
+    return localStorage.getItem('cue_custom_font_name') || '';
+  }
+  function setCustomFontName(val) {
+    localStorage.setItem('cue_custom_font_name', val.trim());
+  }
+  function getFontWeightChoice() {
+    return localStorage.getItem('cue_font_weight_choice') || '600';
+  }
+  function setFontWeightChoice(val) {
+    localStorage.setItem('cue_font_weight_choice', val);
+  }
+  function getBottomOffsetPercent() {
+    const v = parseFloat(localStorage.getItem('cue_bottom_offset_percent'));
+    return Number.isFinite(v) ? v : 0;
+  }
+  function setBottomOffsetPercent(val) {
+    localStorage.setItem('cue_bottom_offset_percent', String(val));
   }
 
   let availableModels = [
@@ -105,18 +163,120 @@
     }
   }
 
-  const originalFetch = window.fetch;
-  const xhrOpen = XMLHttpRequest.prototype.open;
-  const xhrSend = XMLHttpRequest.prototype.send;
+  // ===== SVG Icons =====
+  const paths = {
+    captions: `
+      <rect x="2" y="5" width="20" height="14" rx="2"/>
+      <path d="M10 10H8a2 2 0 0 0 0 4h2"/>
+      <path d="M17 10h-2a2 2 0 0 0 0 4h2"/>
+    `,
+    sparkles: `
+      <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
+    `,
+    radar: `
+      <circle cx="12" cy="12" r="9"/>
+      <path d="M12 12 18.5 5.5"/>
+      <circle cx="12" cy="12" r="3"/>
+    `,
+    settings: `
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+    `,
+    clock: `
+      <circle cx="12" cy="12" r="9"/>
+      <path d="M12 7v5l3 2"/>
+    `,
+    type: `
+      <path d="m4 19 6-14 6 14"/>
+      <path d="M6 15h8"/>
+      <path d="M17 12h5"/>
+      <path d="M19.5 9.5v5"/>
+    `,
+    font: `
+      <path d="M4 7V4h16v3"/>
+      <path d="M9 20h6"/>
+      <path d="M12 4v16"/>
+    `,
+    pipette: `
+      <path d="m2 22 1-5 11-11"/>
+      <path d="m9 6 9 9"/>
+      <path d="M16 5 19 2a2 2 0 0 1 3 3l-3 3"/>
+    `,
+    reset: `
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+      <path d="M3 3v5h5"/>
+    `,
+    close: `
+      <path d="M18 6 6 18M6 6l12 12"/>
+    `,
+    minus: `
+      <path d="M5 12h14"/>
+    `,
+    plus: `
+      <path d="M5 12h14M12 5v14"/>
+    `,
+    layers: `
+      <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+      <polyline points="2 17 12 22 22 17"/>
+      <polyline points="2 12 12 17 22 12"/>
+    `
+  };
+
+  function icon(name, size = 16) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || ''}</svg>`;
+  }
 
   const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[c]);
 
-  function getWatchId() {
+  // ===== Storage Persistence =====
+  function getWatchKey() {
     const m = location.pathname.match(/^\/watch\/(\d+)/);
     return m ? m[1] : '';
   }
+
+  function saveWatchState() {
+    const wk = getWatchKey();
+    if (!wk) return;
+    try {
+      localStorage.setItem(PREFIX + wk, JSON.stringify({
+        offset,
+        fontScale,
+        bilingualMode
+      }));
+    } catch (e) {
+      console.warn('[Cue] Save state failed:', e);
+    }
+  }
+
+  function restoreWatchState() {
+    const wk = getWatchKey();
+    if (!wk) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem(PREFIX + wk) || 'null');
+      if (saved) {
+        offset = Number(saved.offset) || 0;
+        fontScale = Number(saved.fontScale) || 1;
+        bilingualMode = Boolean(saved.bilingualMode);
+      }
+    } catch (e) {
+      console.warn('[Cue] Restore state failed:', e);
+    }
+  }
+
+  function loadNativeStyle() {
+    try {
+      nativeStyle = JSON.parse(localStorage.getItem(STYLE_KEY) || 'null');
+    } catch (e) {
+      nativeStyle = null;
+    }
+  }
+
+  // ===== Network Interception for Netflix Subtitles =====
+  const originalFetch = window.fetch;
+  const xhrOpen = XMLHttpRequest.prototype.open;
+  const xhrSend = XMLHttpRequest.prototype.send;
 
   function safeHost(raw) {
     try { return new URL(String(raw), location.href).hostname; } catch { return ''; }
@@ -137,7 +297,7 @@
     return hinted || typed || (nflxMedia && size > 0 && size <= MAX_BYTES);
   }
 
-  function decode(bytes) {
+  function decodeBytes(bytes) {
     if (bytes[0] === 0xff && bytes[1] === 0xfe) {
       return new TextDecoder('utf-16le').decode(bytes);
     }
@@ -145,8 +305,8 @@
     catch { return ''; }
   }
 
-  function classify(bytes) {
-    const text = decode(bytes);
+  function classifySubtitles(bytes) {
+    const text = decodeBytes(bytes);
     const head = text.replace(/^\uFEFF/, '').trimStart().slice(0, 8192);
     if (/^WEBVTT(?:\s|$)/i.test(head)) return { ext: 'vtt', type: 'WebVTT', text };
     if (/<(?:[\w.-]+:)?tt(?:\s|>)/i.test(head) || /xmlns(?::\w+)?=["'][^"']*ttml/i.test(head)) {
@@ -170,15 +330,15 @@
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
-  function cueCount(type, text) {
+  function countCueMarkers(type, text) {
     if (type === 'WebVTT' || type === 'SRT') return (text.match(/-->/g) || []).length;
     if (type === 'TTML / DFXP') return (text.match(/<(?:[\w.-]+:)?p(?:\s|>)/g) || []).length;
     return 0;
   }
 
-  function store(raw, bytes, source, approximate = false) {
+  function storeCapturedEntry(raw, bytes, source, approximate = false) {
     if (!bytes || !bytes.length || bytes.length > MAX_BYTES) return null;
-    const kind = classify(bytes);
+    const kind = classifySubtitles(bytes);
     if (!kind) return null;
     const signature = hashBytes(bytes);
     const already = entries.find((e) => e.signature === signature);
@@ -193,13 +353,16 @@
     const entry = {
       id: `${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       signature, bytes, type: kind.type, ext: kind.ext, text: kind.text,
-      count: cueCount(kind.type, kind.text),
+      count: countCueMarkers(kind.type, kind.text),
       source: source || 'network', host: safeHost(raw),
       approximate, watched: watchId, capturedAt: new Date().toISOString()
     };
     entries.push(entry);
     totalBytes += bytes.length;
-    if (!selectedEntryId) selectedEntryId = entry.id;
+    if (!selectedEntryId) {
+      selectedEntryId = entry.id;
+      parsedCuesCache = parseCuesFromEntry(entry);
+    }
     statusMessage = `已捕获 ${entries.length} 个文本字幕响应（最新：${entry.count} 条）。`;
     render();
     return entry;
@@ -225,8 +388,8 @@
         chunks.push(value);
       }
       const result = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
+      let off = 0;
+      for (const chunk of chunks) { result.set(chunk, off); off += chunk.length; }
       return result;
     } finally {
       try { reader.releaseLock(); } catch {}
@@ -241,7 +404,7 @@
       if (!response.ok || !shouldInspect(raw, ct, length)) return;
       requestMatches++;
       void readLimitedResponse(response).then((bytes) => {
-        if (bytes && getWatchId() === watchId) store(raw, bytes, source);
+        if (bytes && getWatchKey() === watchId) storeCapturedEntry(raw, bytes, source);
       }).catch(() => { captureErrors++; });
     } catch { captureErrors++; }
   }
@@ -275,12 +438,12 @@
           if (type === '' || type === 'text') {
             const text = this.responseText;
             if (text.length > MAX_BYTES) return;
-            store(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR', true);
+            storeCapturedEntry(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR', true);
           } else if (type === 'arraybuffer' && this.response?.byteLength <= MAX_BYTES) {
-            store(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR');
+            storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR');
           } else if (type === 'blob' && this.response?.size <= MAX_BYTES) {
             void this.response.arrayBuffer().then((buffer) => {
-              store(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR');
+              storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR');
             }).catch(() => { captureErrors++; });
           }
         } catch { captureErrors++; }
@@ -370,11 +533,12 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await readLimitedResponse(resp);
       if (!bytes) throw new Error('文件过大或不支持流读取');
-      const item = store(url, bytes, `播放器轨道 ${track.lang}`);
+      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`);
       if (!item) {
         statusMessage = '地址已找到，但返回内容不是可识别的明文 VTT/TTML/SRT。';
       } else {
         selectedEntryId = item.id;
+        parsedCuesCache = parseCuesFromEntry(item);
         statusMessage = `成功获取 ${track.label}：${item.type}，共 ${item.count} 条字幕！`;
       }
     } catch (e) {
@@ -384,11 +548,9 @@
     render();
   }
 
-  // ---------------- Subtitle Parsers & TTML Handlers ----------------
-
+  // ---------------- Subtitle Parsers (With Complete Newline Cleaning) ----------------
   function parseTimeSeconds(timeStr) {
     if (!timeStr) return 0;
-    // Format: 00:01:09.778 or 00:01:09:12 or 780780000t
     if (timeStr.endsWith('t')) {
       const ticks = parseInt(timeStr.slice(0, -1), 10);
       return ticks / 10000000;
@@ -439,16 +601,17 @@
           const region = p.getAttribute('region') || '';
           const style = p.getAttribute('style') || '';
 
-          // Clone node to safely remove ruby annotation text
           const cloneP = p.cloneNode(true);
           const rubyTextNodes = cloneP.querySelectorAll('[*|ruby="text"], [ruby="text"], span[tts\\:ruby="text"]');
           rubyTextNodes.forEach((node) => node.remove());
 
-          // Replace br tags with \n
+          // Replace br tags with space to prevent line break artifacts
           const brs = cloneP.querySelectorAll('br');
-          brs.forEach((br) => br.replaceWith('\n'));
+          brs.forEach((br) => br.replaceWith(' '));
 
-          const cueText = cloneP.textContent.trim();
+          const rawText = cloneP.textContent;
+          const cueText = cleanSubtitleText(rawText);
+
           cues.push({
             id,
             start: begin,
@@ -460,6 +623,7 @@
             text: cueText
           });
         }
+        cues.sort((a, b) => a.startSec - b.startSec);
         return { type: 'TTML', cues, xmlDoc };
       } catch (e) {
         console.error('Failed to parse TTML:', e);
@@ -484,126 +648,362 @@
             textLines.push(lines[idx]);
             idx++;
           }
+          const rawText = textLines.join(' ');
+          const cueText = cleanSubtitleText(rawText);
           cues.push({
             id: cid,
             start: startStr,
             end: endStr,
             startSec: parseTimeSeconds(startStr),
             endSec: parseTimeSeconds(endStr),
-            text: textLines.join('\n').trim()
+            text: cueText
           });
         } else {
           idx++;
         }
       }
+      cues.sort((a, b) => a.startSec - b.startSec);
       return { type: entry.type, cues, xmlDoc: null };
     }
     return null;
   }
 
-  // ---------------- Subtitle Injection & Rendering ----------------
+  // ---------------- Subtitle Synchronization (Cue v0.3.3 Binary Search) ----------------
+  function getVideo() {
+    const videos = Array.from(document.querySelectorAll('video'));
+    if (!videos.length) return null;
+    videos.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
+    return videos[0];
+  }
 
-  function buildVttContent(cues, translationsMap, mode = 'translated') {
-    let out = 'WEBVTT\n\n';
-    for (const cue of cues) {
-      const trans = translationsMap ? translationsMap[cue.id] : null;
-      let body = '';
-      if (mode === 'bilingual') {
-        body = trans ? `${trans}\n${cue.text}` : cue.text;
+  function findSubtitle(time) {
+    if (!parsedCuesCache || !parsedCuesCache.cues || !parsedCuesCache.cues.length) {
+      return null;
+    }
+    const cues = parsedCuesCache.cues;
+    let low = 0;
+    let high = cues.length - 1;
+    let found = -1;
+
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (cues[mid].startSec <= time) {
+        found = mid;
+        low = mid + 1;
       } else {
-        body = trans || cue.text;
+        high = mid - 1;
       }
-      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${body}\n\n`;
     }
-    return out;
+
+    const cue = cues[found];
+    return cue && time < cue.endSec ? cue : null;
   }
 
-  function injectSubtitleTrackToPlayer(vttText) {
-    const video = document.querySelector('video');
-    if (!video) {
-      alert('未找到 Netflix 播放器 <video> 元素，请先开始播放影片。');
-      return false;
+  // ---------------- Subtitle Appearance & Style (Aligned with Cue v0.3.3 + Font Controls) ----------------
+  function getResolvedFontFamily(sampledFont) {
+    const choice = getFontFamilyChoice();
+    if (choice === 'custom') {
+      const custom = getCustomFontName();
+      if (custom) return `"${custom}", sans-serif`;
+    } else if (choice !== 'default' && FONT_FAMILY_MAP[choice]) {
+      return FONT_FAMILY_MAP[choice];
     }
-
-    // Remove existing cue tracks
-    const existingTracks = video.querySelectorAll('track[data-cue-track="true"]');
-    existingTracks.forEach((t) => t.remove());
-
-    const blob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
-    const blobUrl = URL.createObjectURL(blob);
-
-    const track = document.createElement('track');
-    track.kind = 'subtitles';
-    track.label = 'Cue AI 译文';
-    track.srclang = 'zh';
-    track.src = blobUrl;
-    track.default = true;
-    track.dataset.cueTrack = 'true';
-    video.appendChild(track);
-
-    // Setup custom high-visibility overlay on top of video container
-    setupSubtitleOverlay(video);
-    return true;
+    return sampledFont || '"Netflix Sans", "Helvetica Neue", "PingFang SC", "Hiragino Sans", sans-serif';
   }
 
-  function setupSubtitleOverlay(video) {
-    if (activeOverlay && activeOverlay.isConnected) {
-      activeOverlay.remove();
-    }
-    const container = video.parentElement || document.body;
-    activeOverlay = document.createElement('div');
-    activeOverlay.id = 'cue-subtitle-overlay';
-    activeOverlay.style.cssText = `
-      position: absolute;
-      left: 5%;
-      right: 5%;
-      bottom: 8%;
-      z-index: 2147483640;
-      text-align: center;
-      pointer-events: none;
-      user-select: none;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-      font-weight: 600;
-      font-size: 28px;
-      line-height: 1.4;
-      color: #ffffff;
-      text-shadow: 0 0 4px #000, 0 0 8px #000, 0 2px 4px #000;
-    `;
-    container.style.position = container.style.position || 'relative';
-    container.appendChild(activeOverlay);
+  function applyCaptionStyle() {
+    if (!shadow) return;
+    const caption = shadow.getElementById('caption');
+    if (!caption) return;
 
-    // Time update loop
-    const onTimeUpdate = () => {
-      if (!parsedCuesCache || !translatedResult) return;
-      const t = video.currentTime;
-      const transMap = {};
-      for (const item of (translatedResult.translations || [])) {
-        transMap[item.id] = item.text;
-      }
-      const activeCues = parsedCuesCache.cues.filter((c) => t >= c.startSec && t <= c.endSec);
-      if (activeCues.length === 0) {
-        activeOverlay.innerHTML = '';
-        return;
-      }
-      const htmlParts = activeCues.map((c) => {
-        const trans = transMap[c.id] || c.text;
-        if (bilingualMode) {
-          return `<div><span style="background:rgba(0,0,0,0.65);padding:2px 8px;border-radius:4px;">${h(trans)}</span></div>
-                  <div style="font-size:18px;color:#d8d8d8;margin-top:2px;"><span style="background:rgba(0,0,0,0.5);padding:1px 6px;border-radius:3px;">${h(c.text)}</span></div>`;
-        } else {
-          return `<div><span style="background:rgba(0,0,0,0.7);padding:3px 10px;border-radius:5px;">${h(trans)}</span></div>`;
-        }
-      });
-      activeOverlay.innerHTML = htmlParts.join('<div style="height:6px"></div>');
+    const video = getVideo();
+    const vr = video?.getBoundingClientRect();
+    const validVideo = vr && vr.width > 0 && vr.height > 0;
+
+    const ratio = nativeStyle?.referenceHeight && validVideo
+      ? vr.height / nativeStyle.referenceHeight
+      : 1;
+
+    const style = nativeStyle;
+
+    // 1. Font Family & Weight
+    caption.style.fontFamily = getResolvedFontFamily(style?.fontFamily);
+    caption.style.fontWeight = getFontWeightChoice() || style?.fontWeight || '600';
+    caption.style.fontStyle = style?.fontStyle || 'normal';
+    caption.style.color = style?.color || '#fff';
+    caption.style.textShadow = style?.textShadow && style.textShadow !== 'none'
+      ? style.textShadow
+      : '0 0 7px #000, 0 2px 4px #000';
+    caption.style.backgroundColor = style?.backgroundColor || 'transparent';
+    caption.style.webkitTextStrokeWidth = style?.strokeWidth || '0px';
+    caption.style.webkitTextStrokeColor = style?.strokeColor || 'transparent';
+    caption.style.letterSpacing = style?.letterSpacing || 'normal';
+
+    // 2. Font Size Formula
+    caption.style.fontSize = Math.max(14, Math.min(100,
+      (style?.fontPx || 30) * ratio * fontScale
+    )) + 'px';
+
+    caption.style.lineHeight = String(style?.lineRatio || 1.3);
+
+    // 3. Vertical & Horizontal Position with bottomOffset adjustment
+    const bottomOffsetRatio = getBottomOffsetPercent() / 100;
+    const baseBottom = style?.bottomRatio ?? 0.14;
+    const finalBottom = Math.max(0.02, Math.min(0.8, baseBottom + bottomOffsetRatio));
+
+    if (validVideo) {
+      const x = style?.centerRatio ?? 0.5;
+      caption.style.left = (vr.left + vr.width * x) + 'px';
+      caption.style.bottom = (window.innerHeight - vr.bottom + vr.height * finalBottom) + 'px';
+      caption.style.width = Math.min(vr.width * 0.88, window.innerWidth * 0.94) + 'px';
+    } else {
+      caption.style.left = '50%';
+      caption.style.bottom = (finalBottom * 100) + '%';
+      caption.style.width = '88vw';
+    }
+  }
+
+  function sampleNativeStyle() {
+    const video = getVideo();
+    const containers = Array.from(document.querySelectorAll('.player-timedtext-text-container'));
+    const container = containers.find((el) => {
+      const rect = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 &&
+        st.display !== 'none' && st.visibility !== 'hidden' &&
+        el.textContent.trim().length > 0;
+    });
+
+    if (!container || !video) {
+      statusMessage = '请先开启 Netflix 自带字幕，并在字幕出现时点击采样。';
+      render();
+      return;
+    }
+
+    const spans = Array.from(container.querySelectorAll('span'));
+    const sample = spans.reverse().find((el) =>
+      el.textContent.trim() && el.getBoundingClientRect().height > 0
+    ) || container;
+
+    const style = getComputedStyle(sample);
+    const box = container.getBoundingClientRect();
+    const vr = video.getBoundingClientRect();
+    const fontPx = parseFloat(style.fontSize);
+
+    if (!fontPx || vr.height <= 0) {
+      statusMessage = '无法读取原生字幕字号';
+      render();
+      return;
+    }
+
+    const lineHeight = parseFloat(style.lineHeight);
+
+    nativeStyle = {
+      fontFamily: style.fontFamily,
+      fontWeight: style.fontWeight,
+      fontStyle: style.fontStyle,
+      fontPx,
+      color: style.color,
+      textShadow: style.textShadow,
+      backgroundColor: style.backgroundColor,
+      strokeWidth: style.webkitTextStrokeWidth,
+      strokeColor: style.webkitTextStrokeColor,
+      letterSpacing: style.letterSpacing,
+      lineRatio: Number.isFinite(lineHeight) ? lineHeight / fontPx : 1.25,
+      referenceHeight: vr.height,
+      bottomRatio: Math.max(0, Math.min(0.8, (vr.bottom - box.bottom) / vr.height)),
+      centerRatio: Math.max(0, Math.min(1, (box.left + box.width / 2 - vr.left) / vr.width))
     };
 
-    video.removeEventListener('timeupdate', video.__cueTimeUpdate);
-    video.__cueTimeUpdate = onTimeUpdate;
-    video.addEventListener('timeupdate', onTimeUpdate);
+    try {
+      localStorage.setItem(STYLE_KEY, JSON.stringify(nativeStyle));
+    } catch (e) {
+      console.warn('[Cue] Style save failed:', e);
+    }
+
+    statusMessage = '采样成功！可以关闭 Netflix 原生自带字幕。';
+    render();
+    applyCaptionStyle();
   }
 
-  // ---------------- AI Job Actions ----------------
+  function restoreDefaultStyle() {
+    nativeStyle = null;
+    try {
+      localStorage.removeItem(STYLE_KEY);
+    } catch (e) {
+      console.warn('[Cue]', e);
+    }
+    statusMessage = '已恢复默认字幕样式。';
+    render();
+    applyCaptionStyle();
+  }
 
+  // ===== Fullscreen & Mounting =====
+  function ensureMounted() {
+    if (!host) return;
+    const fs = document.fullscreenElement || document.webkitFullscreenElement;
+    const target = fs && fs.tagName !== 'VIDEO' ? fs : document.body;
+    if (target && host.parentNode !== target) {
+      target.appendChild(host);
+    }
+  }
+
+  // ===== Subtitle Synchronization Loop (100ms) =====
+  function update() {
+    ensureMounted();
+
+    const currentWatchKey = getWatchKey();
+    if (currentWatchKey && currentWatchKey !== watchId) {
+      watchId = currentWatchKey;
+      restoreWatchState();
+    }
+
+    if (!shadow) return;
+    const caption = shadow.getElementById('caption');
+    if (!caption) return;
+
+    const video = getVideo();
+    if (!video || !parsedCuesCache || !parsedCuesCache.cues || !parsedCuesCache.cues.length) {
+      if (lastText !== '') {
+        caption.innerHTML = '';
+        lastText = '';
+      }
+      return;
+    }
+
+    const time = video.currentTime - offset;
+    const cue = findSubtitle(time);
+
+    let html = '';
+    if (cue) {
+      const transMap = {};
+      if (translatedResult && Array.isArray(translatedResult.translations)) {
+        for (const item of translatedResult.translations) {
+          transMap[item.id] = cleanSubtitleText(item.text);
+        }
+      }
+      const transText = transMap[cue.id] || cleanSubtitleText(cue.text);
+      const origText = cleanSubtitleText(cue.text);
+
+      if (bilingualMode && transText !== origText) {
+        html = `<div>${h(transText)}</div><div style="font-size:0.68em;color:#d6d6da;margin-top:4px;">${h(origText)}</div>`;
+      } else {
+        html = `<div>${h(transText)}</div>`;
+      }
+    }
+
+    if (html !== lastText) {
+      caption.innerHTML = html;
+      lastText = html;
+    }
+
+    applyCaptionStyle();
+  }
+
+  // ===== Auto Hide Controls (2800ms) =====
+  function recordActivity() {
+    lastActivity = performance.now();
+  }
+
+  document.addEventListener('mousemove', recordActivity, { passive: true });
+  document.addEventListener('touchstart', recordActivity, { passive: true });
+  document.addEventListener('keydown', recordActivity, true);
+  document.addEventListener('pointerdown', recordActivity, true);
+
+  function nativeControlsVisible() {
+    const el = document.querySelector(
+      '.watch-video--bottom-controls-container,[data-uia="player-controls"],.PlayerControlsNeo__layout'
+    );
+    if (!el) return null;
+    let node = el;
+    while (node && node.nodeType === 1) {
+      const css = getComputedStyle(node);
+      if (css.display === 'none' || css.visibility === 'hidden' || Number(css.opacity) < 0.05) {
+        return false;
+      }
+      node = node.parentElement;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight;
+  }
+
+  function updateControls() {
+    if (!shadow) return;
+    const toggle = shadow.getElementById('toggle');
+    const panel = shadow.getElementById('panel');
+    if (!toggle || !panel) return;
+
+    const video = getVideo();
+    const onWatchPage = /^\/watch\/\d+/.test(location.pathname);
+
+    // Keep visible if not on watch page, video paused, or translation actively running
+    const isJobRunning = activeJobId && currentJobStatus && currentJobStatus.percent < 100;
+    if (!onWatchPage || !video || video.paused || isJobRunning) {
+      toggle.classList.remove('cue-hidden');
+      panel.classList.remove('cue-hidden');
+      return;
+    }
+
+    const recent = performance.now() - lastActivity < AUTO_HIDE_MS;
+    const netflixVisible = nativeControlsVisible();
+    const show = hoveringUI || (recent && netflixVisible !== false);
+
+    toggle.classList.toggle('cue-hidden', !show);
+    panel.classList.toggle('cue-hidden', !show);
+
+    if (!show && opened) {
+      opened = false;
+      panel.hidden = true;
+      toggle.classList.remove('active');
+    }
+  }
+
+  // ===== Timing Offset & Font Scale Adjustments =====
+  function adjustOffset(delta) {
+    offset = Math.round((offset + delta) * 10) / 10;
+    saveWatchState();
+    render();
+    update();
+    recordActivity();
+  }
+
+  function adjustFontScale(delta) {
+    fontScale = Math.max(0.5, Math.min(2, Math.round((fontScale + delta) * 100) / 100));
+    saveWatchState();
+    render();
+    applyCaptionStyle();
+    recordActivity();
+  }
+
+  function adjustBottomOffset(delta) {
+    const cur = getBottomOffsetPercent();
+    const next = Math.max(-20, Math.min(30, cur + delta));
+    setBottomOffsetPercent(next);
+    render();
+    applyCaptionStyle();
+    recordActivity();
+  }
+
+  // Keyboard Shortcuts (Option + [ / ], Option + Shift + [ / ])
+  document.addEventListener('keydown', (event) => {
+    if (!event.altKey || event.metaKey || event.ctrlKey || event.repeat) return;
+    if (event.target?.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target?.tagName)) return;
+
+    const step = event.shiftKey ? 0.5 : 0.1;
+    if (event.code === 'BracketLeft') {
+      event.preventDefault();
+      adjustOffset(-step);
+    } else if (event.code === 'BracketRight') {
+      event.preventDefault();
+      adjustOffset(step);
+    }
+  });
+
+  // Fullscreen Events
+  document.addEventListener('fullscreenchange', ensureMounted);
+  document.addEventListener('webkitfullscreenchange', ensureMounted);
+
+  // ---------------- AI Job Actions ----------------
   async function startAiTranslation() {
     const entry = entries.find((e) => e.id === selectedEntryId) || entries[entries.length - 1];
     if (!entry) {
@@ -632,7 +1032,7 @@
       model: model,
       batchSize: 180,
       concurrency: 2,
-      cues: parsed.cues.map(({ id, start, end, text }) => ({ id, start, end, text }))
+      cues: parsed.cues.map(({ id, start, end, text }) => ({ id, start, end, text: cleanSubtitleText(text) }))
     };
 
     statusMessage = `正在提交整集翻译任务（共 ${parsed.cues.length} 条字幕）...`;
@@ -669,8 +1069,11 @@
       };
 
       if (jobData.status === 'completed') {
+        if (Array.isArray(jobData.translations)) {
+          for (const item of jobData.translations) item.text = cleanSubtitleText(item.text);
+        }
         translatedResult = jobData;
-        statusMessage = `✅ 翻译秒级完成（命中 SQLite 缓存，共 ${jobData.translations.length} 条）！`;
+        statusMessage = `✅ 翻译秒级完成（命中 SQLite 缓存，共 ${jobData.translations?.length || 0} 条）！`;
         render();
         return;
       }
@@ -700,8 +1103,11 @@
         if (data.status === 'completed') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
+          if (Array.isArray(data.translations)) {
+            for (const item of data.translations) item.text = cleanSubtitleText(item.text);
+          }
           translatedResult = data;
-          statusMessage = `✅ 翻译完成！共 ${data.translations?.length || 0} 条。可一键导回播放器。`;
+          statusMessage = `✅ 翻译完成！共 ${data.translations?.length || 0} 条。已自动同步屏幕字幕。`;
           render();
         } else if (data.status === 'cancelled') {
           clearInterval(pollIntervalTimer);
@@ -745,7 +1151,6 @@
   }
 
   // ---------------- Export & Downloads ----------------
-
   function downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -768,10 +1173,27 @@
     downloadBlob(new Blob([item.bytes], { type: 'application/octet-stream' }), name);
   }
 
+  function buildVttContent(cues, translationsMap, mode = 'translated') {
+    let out = 'WEBVTT\n\n';
+    for (const cue of cues) {
+      const rawTrans = translationsMap ? translationsMap[cue.id] : null;
+      const trans = cleanSubtitleText(rawTrans);
+      const orig = cleanSubtitleText(cue.text);
+      let body = '';
+      if (mode === 'bilingual') {
+        body = trans ? `${trans}\n${orig}` : orig;
+      } else {
+        body = trans || orig;
+      }
+      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${body}\n\n`;
+    }
+    return out;
+  }
+
   function downloadTranslatedVtt() {
     if (!parsedCuesCache || !translatedResult) return;
     const transMap = {};
-    for (const item of (translatedResult.translations || [])) transMap[item.id] = item.text;
+    for (const item of (translatedResult.translations || [])) transMap[item.id] = cleanSubtitleText(item.text);
     const vtt = buildVttContent(parsedCuesCache.cues, transMap, bilingualMode ? 'bilingual' : 'translated');
     downloadBlob(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }), `${baseName()}-ai-${getTargetLanguage()}.vtt`);
   }
@@ -782,9 +1204,8 @@
       return;
     }
     const transMap = {};
-    for (const item of (translatedResult.translations || [])) transMap[item.id] = item.text;
+    for (const item of (translatedResult.translations || [])) transMap[item.id] = cleanSubtitleText(item.text);
 
-    // Clone XML and replace <p> texts
     const clonedDoc = parsedCuesCache.xmlDoc.cloneNode(true);
     let pElements = clonedDoc.getElementsByTagNameNS ? clonedDoc.getElementsByTagNameNS('*', 'p') : [];
     if (!pElements || pElements.length === 0) {
@@ -795,7 +1216,7 @@
       const id = p.getAttribute('xml:id') || p.getAttribute('id') || `subtitle${i + 1}`;
       if (transMap[id]) {
         while (p.firstChild) p.removeChild(p.firstChild);
-        p.textContent = transMap[id];
+        p.textContent = cleanSubtitleText(transMap[id]);
       }
     }
     const serializer = new XMLSerializer();
@@ -828,7 +1249,6 @@
   }
 
   // ---------------- UI Rendering ----------------
-
   function renderModelOptions() {
     if (!shadow) return;
     const modelSelect = shadow.getElementById('ai-model');
@@ -842,35 +1262,63 @@
   function render() {
     if (!shadow) return;
     const panel = shadow.getElementById('panel');
-    const tab = shadow.getElementById('toggle');
-    if (!panel || !tab) return;
-    tab.textContent = `CUE AI ${entries.length}`;
+    const toggle = shadow.getElementById('toggle');
+    const toggleText = shadow.getElementById('toggle-text');
+    if (!panel || !toggle) return;
+
+    // Toggle button text
+    if (activeJobId && currentJobStatus && currentJobStatus.percent < 100) {
+      toggleText.textContent = `Cue · ${currentJobStatus.percent.toFixed(0)}%`;
+    } else if (translatedResult) {
+      toggleText.textContent = bilingualMode ? 'Cue · 双语' : 'Cue · 译文';
+    } else if (entries.length > 0) {
+      toggleText.textContent = `Cue · ${entries.length}`;
+    } else {
+      toggleText.textContent = 'Cue';
+    }
+
     panel.hidden = !opened;
+    toggle.classList.toggle('active', opened);
     if (!opened) return;
 
-    // Active tab button states
+    // Active tab
     shadow.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === activeTab);
     });
+    shadow.getElementById('tab-style').hidden = activeTab !== 'style';
     shadow.getElementById('tab-ai').hidden = activeTab !== 'ai';
     shadow.getElementById('tab-raw').hidden = activeTab !== 'raw';
     shadow.getElementById('tab-settings').hidden = activeTab !== 'settings';
 
-    // Status & Stats
+    // Status message
     shadow.getElementById('status').textContent = statusMessage;
-    shadow.getElementById('stats').textContent = `文本响应 ${entries.length} · 候选请求 ${requestMatches} · 错误 ${captureErrors}`;
 
-    // Tracks
-    const tracks = getTracks();
-    if (!tracks.some((t) => t.id === activeTrackId)) activeTrackId = tracks[0]?.id || '';
-    const trackSelect = shadow.getElementById('tracks');
-    if (trackSelect) {
-      trackSelect.innerHTML = tracks.length
-        ? tracks.map((t) => `<option value="${h(t.id)}" ${t.id === activeTrackId ? 'selected' : ''}>${h(t.label)} (${h(t.lang)})</option>`).join('')
-        : '<option value="">等待 Netflix 播放器加载字幕轨道…</option>';
+    // Style Tab Values
+    shadow.getElementById('val-offset').textContent = (offset >= 0 ? '+' : '') + offset.toFixed(1) + 's';
+    shadow.getElementById('val-size').textContent = Math.round(fontScale * 100) + '%';
+    const bottomOff = getBottomOffsetPercent();
+    shadow.getElementById('val-bottom').textContent = (bottomOff >= 0 ? '+' : '') + bottomOff + '%';
+
+    const curFontChoice = getFontFamilyChoice();
+    const selFont = shadow.getElementById('sel-font-family');
+    if (selFont) selFont.value = curFontChoice;
+    const inpCustomFontWrap = shadow.getElementById('wrap-custom-font');
+    if (inpCustomFontWrap) inpCustomFontWrap.hidden = curFontChoice !== 'custom';
+    const inpCustomFont = shadow.getElementById('inp-custom-font');
+    if (inpCustomFont) inpCustomFont.value = getCustomFontName();
+
+    const curWeight = getFontWeightChoice();
+    shadow.querySelectorAll('.weight-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.weight === curWeight);
+    });
+
+    const btnBilingual = shadow.getElementById('btn-toggle-bilingual');
+    if (btnBilingual) {
+      btnBilingual.classList.toggle('active', bilingualMode);
+      btnBilingual.textContent = bilingualMode ? '同屏双语 (译文在上)' : '单语译文模式';
     }
 
-    // Selected entry select for AI translation
+    // AI Tab Values
     const entrySelect = shadow.getElementById('ai-entry-select');
     if (entrySelect) {
       entrySelect.innerHTML = entries.length
@@ -878,7 +1326,6 @@
         : '<option value="">暂未捕获字幕</option>';
     }
 
-    // Progress Bar
     const progWrap = shadow.getElementById('progress-wrap');
     if (currentJobStatus) {
       progWrap.hidden = false;
@@ -891,11 +1338,19 @@
       progWrap.hidden = true;
     }
 
-    // Completion action buttons
     const completeActions = shadow.getElementById('ai-complete-actions');
-    completeActions.hidden = !translatedResult;
+    if (completeActions) completeActions.hidden = !translatedResult;
 
-    // RAW List
+    // RAW Tab Values
+    const tracks = getTracks();
+    if (!tracks.some((t) => t.id === activeTrackId)) activeTrackId = tracks[0]?.id || '';
+    const trackSelect = shadow.getElementById('tracks');
+    if (trackSelect) {
+      trackSelect.innerHTML = tracks.length
+        ? tracks.map((t) => `<option value="${h(t.id)}" ${t.id === activeTrackId ? 'selected' : ''}>${h(t.label)} (${h(t.lang)})</option>`).join('')
+        : '<option value="">等待 Netflix 播放器加载字幕轨道…</option>';
+    }
+
     const list = shadow.getElementById('list');
     if (list) {
       list.innerHTML = entries.length ? entries.map((item, idx) => `
@@ -904,77 +1359,549 @@
           <small>${item.count} 条时间轴标记 · ${item.approximate ? '文本重编码' : '响应字节保留'}</small>
           <div style="display:flex;gap:4px;margin-top:4px;">
             <button data-save="${h(item.id)}" style="flex:1">保存原始响应</button>
-            <button data-use-ai="${h(item.id)}" style="flex:1" class="primary">选为 AI 源</button>
+            <button data-use-ai="${h(item.id)}" style="flex:1" class="btn-primary">选为源字幕</button>
           </div>
         </div>`).join('') : '<p class="hint">尚未捕获文本字幕。打开原生字幕并播放几秒，必要时刷新页面。</p>';
     }
   }
 
   function initUI() {
-    if (!document.body || ui || !getWatchId()) return;
-    ui = document.createElement('div');
-    ui.id = 'cue-native-translator-root';
-    ui.style.cssText = 'position:fixed;right:14px;bottom:82px;z-index:2147483646;pointer-events:auto;';
-    shadow = ui.attachShadow({ mode: 'open' });
-    shadow.innerHTML = `<style>
-      :host{all:initial} *{box-sizing:border-box}
-      #wrap{font-family:-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;color:#fff;font-size:12px}
-      button,select,input{font:inherit;color:#fff}
-      button{cursor:pointer;border:1px solid #525252;border-radius:8px;padding:7px 10px;background:#292929;transition:all 0.15s ease}
-      button:hover{background:#404040}
-      button.primary{background:#e50914;border-color:#e50914;font-weight:600}
-      button.primary:hover{background:#b80710}
-      button.success{background:#2e7d32;border-color:#2e7d32;font-weight:600}
-      button.success:hover{background:#1b5e20}
-      select,input{background:#242424;border:1px solid #505050;border-radius:8px;padding:6px 8px;width:100%}
-      select:focus,input:focus{border-color:#e50914;outline:none}
-      #toggle{background:#141414;border:1px solid #e50914;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:0.4px;padding:8px 14px;box-shadow:0 6px 18px rgba(0,0,0,0.7);cursor:pointer}
-      #panel{width:min(380px,calc(100vw - 24px));max-height:min(75vh,640px);overflow-y:auto;background:rgba(18,18,20,0.98);border:1px solid #444;border-radius:14px;padding:14px;margin-bottom:9px;box-shadow:0 18px 60px rgba(0,0,0,0.85);backdrop-filter:blur(8px)}
-      #panel[hidden]{display:none}
-      .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-      .head b{font-size:15px;color:#fff;display:flex;align-items:center;gap:6px}
-      .badge{font-size:10px;background:#e50914;padding:2px 6px;border-radius:4px;font-weight:700}
-      .tabs{display:flex;gap:4px;border-bottom:1px solid #383838;padding-bottom:8px;margin-bottom:12px}
-      .tab-btn{flex:1;background:transparent;border:none;border-radius:6px;padding:6px 4px;font-size:11px;color:#aaa}
-      .tab-btn.active{background:#303030;color:#fff;font-weight:600}
-      .form-group{margin-bottom:10px}
-      .form-group label{display:block;font-size:11px;color:#aaa;margin-bottom:4px}
-      .buttons{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-      .buttons button{flex:1}
-      .hint{color:#9e9e9e;font-size:11px;line-height:1.45;margin:6px 0}
-      .entry{display:flex;flex-direction:column;gap:4px;background:#242426;border:1px solid #383838;border-radius:8px;padding:8px;margin:6px 0}
-      .entry div{display:flex;justify-content:space-between;align-items:center;gap:6px}
-      small{font-size:10px;color:#aaa}
-      #status{padding:8px;border-radius:8px;background:#202022;line-height:1.4;overflow-wrap:anywhere;margin-bottom:8px;border-left:3px solid #e50914}
-      #stats{color:#888;font-size:10px;margin-bottom:10px}
-      .progress-container{background:#262628;border-radius:8px;padding:10px;border:1px solid #3c3c3e;margin:10px 0}
-      .progress-track{height:8px;background:#151515;border-radius:4px;overflow:hidden;margin:6px 0}
-      .progress-bar{height:100%;width:0%;background:linear-gradient(90deg,#e50914,#ff5252);transition:width 0.3s ease}
-      .grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-    </style><div id="wrap">
+    if (!document.body || host || !getWatchKey()) return;
+
+    host = document.createElement('div');
+    host.id = ID;
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+
+    shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        :host {
+          --cue-bg: #1b1c20;
+          --cue-elevated: #292a30;
+          --cue-hover: #383940;
+          --cue-border: #3c3d44;
+          --cue-text: #f5f5f6;
+          --cue-muted: #96979f;
+          --cue-accent: #e50914;
+        }
+
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+
+        button, select, input {
+          font: inherit;
+          color: var(--cue-text);
+          -webkit-tap-highlight-color: transparent;
+        }
+
+        button {
+          cursor: pointer;
+          border: 1px solid var(--cue-border);
+          border-radius: 8px;
+          background: var(--cue-elevated);
+          transition: background .15s, border-color .15s, transform .1s;
+        }
+
+        button:hover {
+          background: var(--cue-hover);
+          border-color: #666872;
+        }
+
+        button:active {
+          transform: scale(.97);
+        }
+
+        button.btn-primary {
+          background: var(--cue-accent);
+          border-color: var(--cue-accent);
+          color: #fff;
+          font-weight: 650;
+        }
+
+        button.btn-primary:hover {
+          background: #b90912;
+          border-color: #b90912;
+        }
+
+        button.btn-success {
+          background: #2e7d32;
+          border-color: #2e7d32;
+          color: #fff;
+          font-weight: 650;
+        }
+
+        select, input[type="text"], input[type="password"] {
+          background: #24252a;
+          border: 1px solid var(--cue-border);
+          border-radius: 8px;
+          padding: 7px 10px;
+          width: 100%;
+          outline: none;
+        }
+
+        select:focus, input:focus {
+          border-color: var(--cue-accent);
+        }
+
+        /* Subtitle Overlay Layer (Pure drop shadow, no box background) */
+        #caption {
+          position: fixed;
+          left: 50%;
+          bottom: 14%;
+          transform: translateX(-50%);
+          width: 88vw;
+          color: white;
+          text-align: center;
+          font-family: "Netflix Sans", "Helvetica Neue", "PingFang SC", "Hiragino Sans", sans-serif;
+          font-size: 30px;
+          font-weight: 600;
+          line-height: 1.3;
+          white-space: pre-line;
+          overflow-wrap: anywhere;
+          text-shadow: 0 0 7px #000, 0 2px 4px #000;
+          pointer-events: none;
+          user-select: none;
+        }
+
+        /* Floating Capsule Trigger */
+        #toggle {
+          position: fixed;
+          top: 85px;
+          right: 24px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 7px;
+          min-height: 36px;
+          padding: 8px 14px;
+          border: 1px solid rgba(255,255,255,.18);
+          border-radius: 999px;
+          background: rgba(27,28,32,.91);
+          backdrop-filter: blur(16px);
+          -webkit-backdrop-filter: blur(16px);
+          color: var(--cue-text);
+          font-size: 12px;
+          font-weight: 650;
+          letter-spacing: .2px;
+          box-shadow: 0 4px 18px rgba(0,0,0,.5);
+          pointer-events: auto;
+          transition: background .2s, opacity .22s, visibility .22s, transform .2s;
+        }
+
+        #toggle:hover, #toggle.active {
+          background: rgba(56,57,64,.96);
+        }
+
+        /* Control Panel */
+        #panel {
+          position: fixed;
+          top: 132px;
+          right: 24px;
+          width: 340px;
+          max-width: calc(100vw - 32px);
+          max-height: calc(100vh - 155px);
+          overflow-y: auto;
+          padding: 16px;
+          border: 1px solid var(--cue-border);
+          border-radius: 16px;
+          background: rgba(27,28,32,.97);
+          color: var(--cue-text);
+          font: 12.5px -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif;
+          box-shadow: 0 16px 44px rgba(0,0,0,.75);
+          backdrop-filter: blur(20px);
+          -webkit-backdrop-filter: blur(20px);
+          pointer-events: auto;
+          transition: opacity .22s, visibility .22s;
+        }
+
+        #toggle.cue-hidden, #panel.cue-hidden {
+          opacity: 0;
+          visibility: hidden;
+          pointer-events: none;
+        }
+
+        .header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 12px;
+        }
+
+        .header-left {
+          display: flex;
+          align-items: center;
+          gap: 9px;
+        }
+
+        .header-icon {
+          width: 32px;
+          height: 32px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: #fff;
+          background: #b90912;
+          border-radius: 8px;
+        }
+
+        .title {
+          font-size: 15px;
+          font-weight: 650;
+          line-height: 1.2;
+        }
+
+        .subtitle {
+          margin-top: 2px;
+          font-size: 9.5px;
+          color: var(--cue-muted);
+          letter-spacing: .7px;
+        }
+
+        .icon-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 28px;
+          height: 28px;
+          border: 0;
+          border-radius: 6px;
+          color: var(--cue-muted);
+          background: transparent;
+        }
+
+        .icon-btn:hover {
+          background: var(--cue-hover);
+          color: #fff;
+        }
+
+        /* Tabs */
+        .tabs {
+          display: flex;
+          gap: 4px;
+          border-bottom: 1px solid var(--cue-border);
+          padding-bottom: 8px;
+          margin-bottom: 12px;
+        }
+
+        .tab-btn {
+          flex: 1;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 4px;
+          background: transparent;
+          border: 0;
+          border-radius: 6px;
+          padding: 6px 3px;
+          font-size: 11px;
+          color: var(--cue-muted);
+          transition: background .15s, color .15s;
+        }
+
+        .tab-btn:hover {
+          background: var(--cue-hover);
+          color: var(--cue-text);
+        }
+
+        .tab-btn.active {
+          background: var(--cue-elevated);
+          color: #fff;
+          font-weight: 600;
+        }
+
+        /* Form elements & sections */
+        .section {
+          margin-top: 14px;
+        }
+
+        .section-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          margin-bottom: 8px;
+        }
+
+        .section-title {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          color: #d6d6da;
+          font-size: 12px;
+          font-weight: 500;
+        }
+
+        .value {
+          color: var(--cue-text);
+          font-variant-numeric: tabular-nums;
+          font-size: 12.5px;
+          font-weight: 650;
+        }
+
+        .grid4 {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 5px;
+        }
+
+        .step-button {
+          min-height: 32px;
+          padding: 6px 2px;
+          border: 1px solid var(--cue-border);
+          border-radius: 7px;
+          background: var(--cue-elevated);
+          color: #e4e4e7;
+          font-size: 11.5px;
+          font-weight: 550;
+          font-variant-numeric: tabular-nums;
+        }
+
+        .step-button:hover { background: var(--cue-hover); }
+
+        .btn-row {
+          display: flex;
+          gap: 6px;
+          margin-top: 8px;
+        }
+
+        .btn-full {
+          width: 100%;
+          min-height: 34px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 7px;
+          font-size: 11.5px;
+          padding: 6px 10px;
+        }
+
+        .segmented {
+          display: flex;
+          gap: 4px;
+          background: #141518;
+          padding: 3px;
+          border-radius: 8px;
+          border: 1px solid var(--cue-border);
+        }
+
+        .segmented button {
+          flex: 1;
+          border: 0;
+          background: transparent;
+          font-size: 11px;
+          padding: 5px 2px;
+          border-radius: 6px;
+          color: var(--cue-muted);
+        }
+
+        .segmented button.active {
+          background: var(--cue-elevated);
+          color: #fff;
+          font-weight: 600;
+        }
+
+        .divider {
+          height: 1px;
+          margin: 14px 0 10px;
+          background: var(--cue-border);
+        }
+
+        #status {
+          margin-bottom: 12px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: #25262b;
+          color: var(--cue-muted);
+          font-size: 11px;
+          line-height: 1.45;
+          white-space: pre-line;
+          overflow-wrap: anywhere;
+          border-left: 3px solid var(--cue-accent);
+        }
+
+        .form-group {
+          margin-bottom: 10px;
+        }
+
+        .form-group label {
+          display: block;
+          font-size: 11px;
+          color: var(--cue-muted);
+          margin-bottom: 4px;
+        }
+
+        .progress-box {
+          background: #25262b;
+          border-radius: 8px;
+          padding: 10px;
+          border: 1px solid var(--cue-border);
+          margin: 10px 0;
+        }
+
+        .progress-track {
+          height: 7px;
+          background: #151518;
+          border-radius: 4px;
+          overflow: hidden;
+          margin: 6px 0;
+        }
+
+        .progress-bar {
+          height: 100%;
+          width: 0%;
+          background: linear-gradient(90deg, #e50914, #ff5252);
+          transition: width .3s ease;
+        }
+
+        .entry {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          background: #24252a;
+          border: 1px solid var(--cue-border);
+          border-radius: 8px;
+          padding: 8px;
+          margin: 6px 0;
+        }
+
+        .entry div {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+        }
+
+        .hint {
+          color: var(--cue-muted);
+          font-size: 10.5px;
+          line-height: 1.4;
+          margin: 6px 0;
+        }
+      </style>
+
+      <div id="caption"></div>
+
+      <button id="toggle" aria-label="Cue 字幕设置" title="Cue">
+        ${icon('captions', 16)}
+        <span id="toggle-text">Cue</span>
+      </button>
+
       <div id="panel" hidden>
-        <div class="head">
-          <b><span>Cue</span><span class="badge">v0.2</span></b>
-          <button id="close" aria-label="关闭" style="padding:4px 8px;border-radius:6px">✕</button>
+        <div class="header">
+          <div class="header-left">
+            <div class="header-icon">${icon('captions', 18)}</div>
+            <div>
+              <div class="title">Cue</div>
+              <div class="subtitle">AI SUBTITLES · V${VERSION}</div>
+            </div>
+          </div>
+          <button id="close" class="icon-btn" title="关闭面板" aria-label="关闭面板">
+            ${icon('close', 16)}
+          </button>
         </div>
 
         <div class="tabs">
-          <button class="tab-btn active" data-tab="ai">✨ AI 翻译</button>
-          <button class="tab-btn" data-tab="raw">📡 原生捕获</button>
-          <button class="tab-btn" data-tab="settings">⚙️ 设置</button>
+          <button class="tab-btn active" data-tab="style">${icon('type', 13)} 样式</button>
+          <button class="tab-btn" data-tab="ai">${icon('sparkles', 13)} AI 翻译</button>
+          <button class="tab-btn" data-tab="raw">${icon('radar', 13)} 原生捕获</button>
+          <button class="tab-btn" data-tab="settings">${icon('settings', 13)} 设置</button>
         </div>
 
         <div id="status"></div>
-        <div id="stats"></div>
 
-        <!-- TAB: AI TRANSLATION -->
-        <div id="tab-ai">
+        <!-- TAB 1: SUBTITLE STYLE & CONTROLS (Cue v0.3.3 + Font Family/Weight) -->
+        <div id="tab-style">
+          <!-- Timing Offset -->
+          <div class="section" style="margin-top:0">
+            <div class="section-head">
+              <div class="section-title">${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span></div>
+              <span id="val-offset" class="value">+0.0s</span>
+            </div>
+            <div class="grid4">
+              <button id="btn-offset-m5" class="step-button" title="提前 0.5 秒">−0.5</button>
+              <button id="btn-offset-m1" class="step-button" title="提前 0.1 秒">−0.1</button>
+              <button id="btn-offset-p1" class="step-button" title="延后 0.1 秒">+0.1</button>
+              <button id="btn-offset-p5" class="step-button" title="延后 0.5 秒">+0.5</button>
+            </div>
+            <div class="btn-row">
+              <button id="btn-offset-reset" class="btn-full" style="flex:1">${icon('reset', 13)} 重置偏移</button>
+              <button id="btn-toggle-bilingual" class="btn-full" style="flex:1">${icon('layers', 13)} 单语/双语</button>
+            </div>
+          </div>
+
+          <!-- Font Scale -->
+          <div class="section">
+            <div class="section-head">
+              <div class="section-title">${icon('type', 14)} <span>字幕字号缩放</span></div>
+              <span id="val-size" class="value">100%</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="btn-font-smaller" class="step-button" style="flex:1" title="缩小字号">− 5%</button>
+              <button id="btn-font-reset" class="step-button" style="flex:1" title="重置 100%">重置</button>
+              <button id="btn-font-bigger" class="step-button" style="flex:1" title="放大字号">+ 5%</button>
+            </div>
+          </div>
+
+          <!-- Font Family & Weight -->
+          <div class="section">
+            <div class="section-head">
+              <div class="section-title">${icon('font', 14)} <span>字体选择 (Font Family)</span></div>
+            </div>
+            <select id="sel-font-family">
+              <option value="default">跟随默认 / 原生采样</option>
+              <option value="pingfang">苹方 (PingFang SC)</option>
+              <option value="noto-sans">思源黑体 (Noto Sans SC)</option>
+              <option value="songti">思源宋体 / 宋体 (Songti SC)</option>
+              <option value="yuanti">圆体 (Yuanti SC)</option>
+              <option value="kaiti">楷体 (Kaiti SC)</option>
+              <option value="heiti">系统黑体 / 微软雅黑</option>
+              <option value="custom">自定义字体...</option>
+            </select>
+            <div id="wrap-custom-font" class="form-group" hidden style="margin-top:6px;">
+              <input type="text" id="inp-custom-font" placeholder="输入本机字体名 (例如 LXGW WenKai)" />
+            </div>
+
+            <div class="section-head" style="margin-top:8px;">
+              <span style="font-size:11px;color:var(--cue-muted);">字重选择 (Font Weight)</span>
+            </div>
+            <div class="segmented">
+              <button class="weight-btn" data-weight="400">常规 (400)</button>
+              <button class="weight-btn" data-weight="500">适中 (500)</button>
+              <button class="weight-btn active" data-weight="600">半粗 (600)</button>
+              <button class="weight-btn" data-weight="700">粗体 (700)</button>
+            </div>
+          </div>
+
+          <!-- Bottom Position Adjustment -->
+          <div class="section">
+            <div class="section-head">
+              <div class="section-title"><span>垂直高度 (底部距离微调)</span></div>
+              <span id="val-bottom" class="value">+0%</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="btn-bottom-down" class="step-button" style="flex:1" title="下移字幕">− 2%</button>
+              <button id="btn-bottom-reset" class="step-button" style="flex:1" title="重置位置">默认位置</button>
+              <button id="btn-bottom-up" class="step-button" style="flex:1" title="上移字幕">+ 2%</button>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <!-- Netflix Sampling & Reset -->
+          <button id="btn-sample-style" class="btn-full" style="margin-bottom:6px;">
+            ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
+          </button>
+          <button id="btn-default-style" class="btn-full">
+            ${icon('reset', 14)} <span>恢复默认字幕样式</span>
+          </button>
+        </div>
+
+        <!-- TAB 2: AI TRANSLATION -->
+        <div id="tab-ai" hidden>
           <div class="form-group">
             <label for="ai-entry-select">源字幕文件</label>
             <select id="ai-entry-select"></select>
           </div>
 
-          <div class="grid2">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
             <div class="form-group">
               <label for="ai-model">AI 模型</label>
               <select id="ai-model"></select>
@@ -990,51 +1917,47 @@
             </div>
           </div>
 
-          <div class="buttons">
-            <button id="btn-start-ai" class="primary">🚀 开始全片 AI 翻译</button>
-            <button id="btn-cancel-ai" hidden style="background:#555">取消</button>
+          <div style="display:flex;gap:6px;margin:8px 0;">
+            <button id="btn-start-ai" class="btn-primary" style="flex:1;min-height:36px;">🚀 开始全片 AI 翻译</button>
+            <button id="btn-cancel-ai" hidden style="background:#555;min-height:36px;padding:0 12px;">取消</button>
           </div>
 
           <!-- Progress Bar -->
-          <div id="progress-wrap" class="progress-container" hidden>
+          <div id="progress-wrap" class="progress-box" hidden>
             <div style="display:flex;justify-content:space-between;align-items:center;">
-              <small><b>翻译进度</b></small>
+              <small><b>并发翻译进度</b></small>
               <small id="progress-text">0%</small>
             </div>
             <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
           </div>
 
-          <!-- Completed Actions -->
-          <div id="ai-complete-actions" hidden style="margin-top:12px;padding-top:10px;border-top:1px solid #383838">
-            <div style="font-weight:600;font-size:12px;color:#4caf50;margin-bottom:8px">🎉 翻译已就绪，请选择操作：</div>
-            <div class="buttons">
-              <button id="btn-inject-player" class="success">🎬 导回播放器观看</button>
-              <button id="btn-toggle-bilingual">切换双语/单语</button>
-            </div>
-            <div class="buttons">
-              <button id="btn-dl-vtt">下载 .vtt</button>
-              <button id="btn-dl-ttml">下载 .ttml</button>
-              <button id="btn-dl-json">下载 .json</button>
+          <!-- Export Actions -->
+          <div id="ai-complete-actions" hidden style="margin-top:10px;padding-top:10px;border-top:1px solid var(--cue-border)">
+            <div style="font-weight:600;font-size:11.5px;color:#4caf50;margin-bottom:6px">🎉 翻译已完成，可导出备份：</div>
+            <div style="display:flex;gap:5px;">
+              <button id="btn-dl-vtt" style="flex:1;padding:6px 2px;">下载 .vtt</button>
+              <button id="btn-dl-ttml" style="flex:1;padding:6px 2px;">下载 .ttml</button>
+              <button id="btn-dl-json" style="flex:1;padding:6px 2px;">下载 .json</button>
             </div>
           </div>
         </div>
 
-        <!-- TAB: RAW PROBE -->
+        <!-- TAB 3: RAW PROBE -->
         <div id="tab-raw" hidden>
           <div class="form-group">
             <label for="tracks">播放器字幕轨道</label>
             <select id="tracks"></select>
           </div>
-          <div class="buttons">
-            <button id="refresh">刷新轨道</button>
-            <button id="capture" class="primary">获取所选轨道</button>
+          <div style="display:flex;gap:6px;margin-bottom:10px;">
+            <button id="btn-refresh-tracks" style="flex:1;padding:7px">刷新轨道</button>
+            <button id="btn-capture-track" class="btn-primary" style="flex:1;padding:7px">获取所选轨道</button>
           </div>
           <div class="hint">已捕获的字幕网络响应列表：</div>
           <div id="list"></div>
-          <button id="diagnostics" style="width:100%;margin-top:8px">导出诊断 JSON</button>
+          <button id="btn-diagnostics" style="width:100%;margin-top:8px;padding:7px;">导出诊断 JSON</button>
         </div>
 
-        <!-- TAB: SETTINGS -->
+        <!-- TAB 4: SETTINGS -->
         <div id="tab-settings" hidden>
           <div class="form-group">
             <label for="cfg-endpoint">API 网关地址</label>
@@ -1046,114 +1969,179 @@
           </div>
 
           <div class="form-group">
-            <label for="cfg-token">API Token (轻量鉴权凭证)</label>
-            <input type="password" id="cfg-token" placeholder="从 Steam Machine 获取的 32 位 Token" />
+            <label for="cfg-token">API Token (32 位鉴权凭证)</label>
+            <input type="password" id="cfg-token" placeholder="从 Steam Machine 获取的 Token" />
           </div>
 
-          <div class="buttons">
-            <button id="btn-save-settings" class="primary">保存设置</button>
-            <button id="btn-test-conn">测试连接</button>
+          <div style="display:flex;gap:6px;margin-top:10px;">
+            <button id="btn-save-settings" class="btn-primary" style="flex:1;padding:8px;">保存设置</button>
+            <button id="btn-test-conn" style="flex:1;padding:8px;">测试连通性</button>
           </div>
-          <div class="hint">Token 与地址保存在本地浏览器的 localStorage 中。</div>
         </div>
-
       </div>
-      <button id="toggle">CUE AI 0</button>
-    </div>`;
+    `;
 
-    document.body.appendChild(ui);
+    document.body.appendChild(host);
 
-    // Tab switcher
-    shadow.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        activeTab = btn.dataset.tab;
-        render();
-      });
-    });
+    // Event Bindings
+    const $ = (id) => shadow.getElementById(id);
 
-    shadow.getElementById('toggle').addEventListener('click', () => {
+    // Hover UI for auto-hide
+    for (const el of [$('toggle'), $('panel')]) {
+      el.addEventListener('mouseenter', () => { hoveringUI = true; recordActivity(); });
+      el.addEventListener('mouseleave', () => { hoveringUI = false; recordActivity(); });
+    }
+
+    // Toggle & Close
+    $('toggle').onclick = () => {
+      recordActivity();
       opened = !opened;
       render();
       if (opened) void fetchRemoteModels();
-    });
-    shadow.getElementById('close').addEventListener('click', () => { opened = false; render(); });
+    };
+    $('close').onclick = () => {
+      opened = false;
+      render();
+    };
 
-    // AI actions
-    shadow.getElementById('btn-start-ai').addEventListener('click', () => void startAiTranslation());
-    shadow.getElementById('btn-cancel-ai').addEventListener('click', () => void cancelAiJob());
-    shadow.getElementById('ai-entry-select').addEventListener('change', (e) => {
-      selectedEntryId = e.target.value;
-    });
-    shadow.getElementById('ai-model').addEventListener('change', (e) => setSelectedModel(e.target.value));
-    shadow.getElementById('ai-target-lang').addEventListener('change', (e) => setTargetLanguage(e.target.value));
-
-    // Player injection & exports
-    shadow.getElementById('btn-inject-player').addEventListener('click', () => {
-      if (!parsedCuesCache || !translatedResult) return;
-      const transMap = {};
-      for (const item of (translatedResult.translations || [])) transMap[item.id] = item.text;
-      const vtt = buildVttContent(parsedCuesCache.cues, transMap, bilingualMode ? 'bilingual' : 'translated');
-      if (injectSubtitleTrackToPlayer(vtt)) {
-        statusMessage = `✅ 已成功注入播放器！${bilingualMode ? '（双语模式）' : '（单语译文）'}`;
+    // Tabs
+    shadow.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.onclick = () => {
+        activeTab = btn.dataset.tab;
+        recordActivity();
         render();
-      }
+      };
     });
 
-    shadow.getElementById('btn-toggle-bilingual').addEventListener('click', () => {
+    // Style Tab Controls
+    $('btn-offset-m5').onclick = () => adjustOffset(-0.5);
+    $('btn-offset-m1').onclick = () => adjustOffset(-0.1);
+    $('btn-offset-p1').onclick = () => adjustOffset(0.1);
+    $('btn-offset-p5').onclick = () => adjustOffset(0.5);
+    $('btn-offset-reset').onclick = () => {
+      offset = 0;
+      saveWatchState();
+      render();
+      update();
+      recordActivity();
+    };
+
+    $('btn-toggle-bilingual').onclick = () => {
       bilingualMode = !bilingualMode;
-      shadow.getElementById('btn-toggle-bilingual').textContent = bilingualMode ? '当前：双语' : '当前：单语';
-      if (parsedCuesCache && translatedResult) {
-        const transMap = {};
-        for (const item of (translatedResult.translations || [])) transMap[item.id] = item.text;
-        const vtt = buildVttContent(parsedCuesCache.cues, transMap, bilingualMode ? 'bilingual' : 'translated');
-        injectSubtitleTrackToPlayer(vtt);
-      }
+      saveWatchState();
+      render();
+      update();
+      recordActivity();
+    };
+
+    $('btn-font-smaller').onclick = () => adjustFontScale(-0.05);
+    $('btn-font-reset').onclick = () => {
+      fontScale = 1;
+      saveWatchState();
+      render();
+      applyCaptionStyle();
+      recordActivity();
+    };
+    $('btn-font-bigger').onclick = () => adjustFontScale(0.05);
+
+    // Font Family Select
+    $('sel-font-family').onchange = (e) => {
+      setFontFamilyChoice(e.target.value);
+      render();
+      applyCaptionStyle();
+      recordActivity();
+    };
+    $('inp-custom-font').oninput = (e) => {
+      setCustomFontName(e.target.value);
+      applyCaptionStyle();
+      recordActivity();
+    };
+
+    // Font Weight
+    shadow.querySelectorAll('.weight-btn').forEach((btn) => {
+      btn.onclick = () => {
+        setFontWeightChoice(btn.dataset.weight);
+        render();
+        applyCaptionStyle();
+        recordActivity();
+      };
     });
 
-    shadow.getElementById('btn-dl-vtt').addEventListener('click', downloadTranslatedVtt);
-    shadow.getElementById('btn-dl-ttml').addEventListener('click', downloadTranslatedTtml);
-    shadow.getElementById('btn-dl-json').addEventListener('click', downloadTranslatedJson);
+    // Bottom Position
+    $('btn-bottom-down').onclick = () => adjustBottomOffset(-2);
+    $('btn-bottom-reset').onclick = () => {
+      setBottomOffsetPercent(0);
+      render();
+      applyCaptionStyle();
+      recordActivity();
+    };
+    $('btn-bottom-up').onclick = () => adjustBottomOffset(2);
 
-    // Raw Tab Actions
-    shadow.getElementById('refresh').addEventListener('click', render);
-    shadow.getElementById('tracks').addEventListener('change', (e) => { activeTrackId = e.target.value; });
-    shadow.getElementById('capture').addEventListener('click', () => { void captureSelected(); });
-    shadow.getElementById('diagnostics').addEventListener('click', downloadDiagnostics);
-    shadow.getElementById('list').addEventListener('click', (e) => {
+    // Style Actions
+    $('btn-sample-style').onclick = () => {
+      sampleNativeStyle();
+      recordActivity();
+    };
+    $('btn-default-style').onclick = () => {
+      restoreDefaultStyle();
+      recordActivity();
+    };
+
+    // AI Tab Controls
+    $('btn-start-ai').onclick = () => void startAiTranslation();
+    $('btn-cancel-ai').onclick = () => void cancelAiJob();
+    $('ai-entry-select').onchange = (e) => {
+      selectedEntryId = e.target.value;
+      const entry = entries.find((x) => x.id === selectedEntryId);
+      if (entry) parsedCuesCache = parseCuesFromEntry(entry);
+    };
+    $('ai-model').onchange = (e) => setSelectedModel(e.target.value);
+    $('ai-target-lang').onchange = (e) => setTargetLanguage(e.target.value);
+
+    $('btn-dl-vtt').onclick = downloadTranslatedVtt;
+    $('btn-dl-ttml').onclick = downloadTranslatedTtml;
+    $('btn-dl-json').onclick = downloadTranslatedJson;
+
+    // RAW Tab Controls
+    $('btn-refresh-tracks').onclick = render;
+    $('tracks').onchange = (e) => { activeTrackId = e.target.value; };
+    $('btn-capture-track').onclick = () => void captureSelected();
+    $('btn-diagnostics').onclick = downloadDiagnostics;
+    $('list').onclick = (e) => {
       const btnSave = e.target.closest('button[data-save]');
       if (btnSave) downloadEntry(btnSave.dataset.save);
       const btnUseAi = e.target.closest('button[data-use-ai]');
       if (btnUseAi) {
         selectedEntryId = btnUseAi.dataset.useAi;
+        const entry = entries.find((x) => x.id === selectedEntryId);
+        if (entry) parsedCuesCache = parseCuesFromEntry(entry);
         activeTab = 'ai';
         statusMessage = '已选择指定字幕作为 AI 翻译源。';
         render();
       }
-    });
+    };
 
     // Settings
-    const inputEndpoint = shadow.getElementById('cfg-endpoint');
-    const selectPreset = shadow.getElementById('cfg-endpoint-preset');
-    const inputToken = shadow.getElementById('cfg-token');
+    const inputEndpoint = $('cfg-endpoint');
+    const selectPreset = $('cfg-endpoint-preset');
+    const inputToken = $('cfg-token');
 
     inputEndpoint.value = getApiEndpoint();
     inputToken.value = getApiToken();
 
-    selectPreset.addEventListener('change', (e) => {
-      if (e.target.value !== 'custom') {
-        inputEndpoint.value = e.target.value;
-      }
-    });
+    selectPreset.onchange = (e) => {
+      if (e.target.value !== 'custom') inputEndpoint.value = e.target.value;
+    };
 
-    shadow.getElementById('btn-save-settings').addEventListener('click', () => {
+    $('btn-save-settings').onclick = () => {
       setApiEndpoint(inputEndpoint.value);
       setApiToken(inputToken.value);
       statusMessage = '设置已保存。';
       void fetchRemoteModels();
       render();
-    });
+    };
 
-    shadow.getElementById('btn-test-conn').addEventListener('click', async () => {
+    $('btn-test-conn').onclick = async () => {
       const endpoint = inputEndpoint.value.trim().replace(/\/+$/, '');
       const token = inputToken.value.trim();
       statusMessage = '正在测试 API 网关连通性...';
@@ -1170,16 +2158,17 @@
         statusMessage = `❌ 连接失败: ${e.message}`;
       }
       render();
-    });
+    };
 
     renderModelOptions();
     render();
+    applyCaptionStyle();
   }
 
   function maintainUI() {
-    const next = getWatchId();
-    if (next !== watchId) {
-      watchId = next;
+    const nextWatchKey = getWatchKey();
+    if (nextWatchKey !== watchId) {
+      watchId = nextWatchKey;
       entries.length = 0;
       hashes.clear();
       totalBytes = 0;
@@ -1193,24 +2182,34 @@
       parsedCuesCache = null;
       if (pollIntervalTimer) clearInterval(pollIntervalTimer);
       pollIntervalTimer = null;
-      if (activeOverlay) { activeOverlay.remove(); activeOverlay = null; }
       statusMessage = '已切换影片。请打开 Netflix 原生字幕播放数秒。';
+      restoreWatchState();
       if (shadow) render();
     }
-    if (!next) {
-      if (ui) { ui.remove(); ui = null; shadow = null; opened = false; }
+
+    if (!nextWatchKey) {
+      if (host) { host.remove(); host = null; shadow = null; opened = false; }
       return;
     }
-    if (ui && !ui.isConnected) { ui = null; shadow = null; }
+
+    if (host && !host.isConnected) { host = null; shadow = null; }
     initUI();
   }
 
-  watchId = getWatchId();
+  // ===== Startup =====
+  loadNativeStyle();
+  watchId = getWatchKey();
+  restoreWatchState();
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', maintainUI, { once: true });
   } else {
     maintainUI();
   }
+
   setInterval(maintainUI, 1000);
-  console.info(`[Cue Native Translator ${VERSION}] loaded in page context; ready for AI subtitle workflow.`);
+  setInterval(update, 100);
+  setInterval(updateControls, 150);
+
+  console.info(`[Cue Native Translator ${VERSION}] loaded with Cue v0.3.3 style overlay & font controls.`);
 })();

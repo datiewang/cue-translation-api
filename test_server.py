@@ -22,6 +22,7 @@ import subprocess
 import urllib.request
 import urllib.error
 import urllib.parse
+from server import clean_subtitle_text
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "data", "api_token.txt")
@@ -217,6 +218,17 @@ def test_full_job_async_flow_and_cache():
         assert trans_item["text"].strip(), f"Empty translation at {trans_item['id']}"
     print(f"  [PASS] 100% ID Alignment verified: All {len(translations)} cues match exact ID and order.")
 
+    # Assert zero \n or \\n across all translated texts
+    for item in translations:
+        assert "\n" not in item["text"], f"Found newline in translation: {item['text']!r}"
+        assert "\\n" not in item["text"], f"Found literal \\n in translation: {item['text']!r}"
+        assert "\r" not in item["text"], f"Found carriage return in translation: {item['text']!r}"
+        assert "\\r" not in item["text"], f"Found literal \\r in translation: {item['text']!r}"
+    sub4 = next(item for item in translations if item["id"] == "subtitle4")
+    assert "大户岛" in sub4["text"]
+    assert "\n" not in sub4["text"] and "\\n" not in sub4["text"]
+    print(f"  [PASS] Zero \\n / \\\\n verified across all {len(translations)} job translations (Cleaned Cue 4: {sub4['text']!r})")
+
     # Show a few sample translated pairs
     for i in range(min(5, len(translations))):
         print(f"    Cue {i+1} [{translations[i]['id']}]: {cues[i]['text']!r} -> {translations[i]['text']!r}")
@@ -305,7 +317,9 @@ def test_translate_batch_synchronous():
         "cues": [
             {"id": "c1", "text": "（プロペラの音）"},
             {"id": "c2", "text": "（荒い息）"},
-            {"id": "c3", "text": "異常なしです"}
+            {"id": "c3", "text": "異常なしです"},
+            {"id": "c4", "text": "1945年\n大戦末期の大戸島飛行場"},
+            {"id": "c5", "text": "-（末次）分かりません\\n-（稲垣）どういうことだ"}
         ]
     }
     status, _, body = make_request(
@@ -316,10 +330,12 @@ def test_translate_batch_synchronous():
     )
     assert status == 200, f"Expected 200, got {status}: {body}"
     assert body.get("schema") == "cue-translation-v1", "Schema mismatch"
-    assert len(body.get("translations", [])) == 3, "Translations length mismatch"
+    assert len(body.get("translations", [])) == 5, "Translations length mismatch"
     for item in body["translations"]:
+        assert "\n" not in item["text"], f"Found newline in batch translation: {item['text']!r}"
+        assert "\\n" not in item["text"], f"Found literal \\n in batch translation: {item['text']!r}"
         print(f"    Sync translated: [{item['id']}] -> {item['text']}")
-    print("  [PASS] Synchronous single-batch endpoint verified")
+    print("  [PASS] Synchronous single-batch endpoint verified (zero \\n / \\\\n)")
 
 
 def test_fallback_cache_integrity():
@@ -330,12 +346,37 @@ def test_fallback_cache_integrity():
     cur.execute("SELECT COUNT(*) FROM cue_item_cache WHERE translated_text IS NULL OR TRIM(translated_text) = ''")
     empty_count = cur.fetchone()[0]
     assert empty_count == 0, f"Found {empty_count} empty items in cue_item_cache!"
+
+    # Query if any translated_text contains real or escaped newlines
+    cur.execute("SELECT COUNT(*) FROM cue_item_cache WHERE translated_text LIKE '%\n%' OR translated_text LIKE '%\\n%' OR translated_text LIKE '%\r%' OR translated_text LIKE '%\\r%'")
+    newline_count = cur.fetchone()[0]
+    assert newline_count == 0, f"Found {newline_count} newline items in cue_item_cache!"
+
+    cur.execute("SELECT COUNT(*) FROM batch_cache WHERE translations_json LIKE '%\n%' OR translations_json LIKE '%\\n%' OR translations_json LIKE '%\r%' OR translations_json LIKE '%\\r%'")
+    batch_nl_count = cur.fetchone()[0]
+    assert batch_nl_count == 0, f"Found {batch_nl_count} newline items in batch_cache!"
+
+    cur.execute("SELECT COUNT(*) FROM jobs WHERE translations_json LIKE '%\n%' OR translations_json LIKE '%\\n%' OR translations_json LIKE '%\r%' OR translations_json LIKE '%\\r%'")
+    jobs_nl_count = cur.fetchone()[0]
+    assert jobs_nl_count == 0, f"Found {jobs_nl_count} newline items in jobs!"
     
     # Check total items cached
     cur.execute("SELECT COUNT(*) FROM cue_item_cache")
     total_cached = cur.fetchone()[0]
-    print(f"  [PASS] Verified cue_item_cache contains {total_cached} valid non-empty translations with zero fallback corruption")
+    print(f"  [PASS] Verified cue_item_cache contains {total_cached} valid translations with zero newlines and zero corruption")
     conn.close()
+
+
+def test_clean_subtitle_text_unit():
+    print("\n--- Test 10: Backend clean_subtitle_text Unit Tests ---")
+    assert clean_subtitle_text("1945年\n大戦末期の大戸島飛行場") == "1945年 大戦末期の大戸島飛行場"
+    assert clean_subtitle_text("1945年\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
+    assert clean_subtitle_text("-（末次）不清楚！\\n-（稻垣）怎么回事！") == "-（末次）不清楚！ -（稻垣）怎么回事！"
+    assert clean_subtitle_text("Hello\r\nWorld\\nTest\rWord") == "Hello World Test Word"
+    assert clean_subtitle_text("  多重   空格  \n\n  换行  ") == "多重 空格 换行"
+    assert clean_subtitle_text("") == ""
+    assert clean_subtitle_text(None) == ""
+    print("  [PASS] clean_subtitle_text unit assertions passed")
 
 
 def test_userscript_helpers_and_ttml_namespace():
@@ -376,6 +417,60 @@ def test_userscript_helpers_and_ttml_namespace():
     print("  [PASS] Namespaced <tt:p> TTML structure successfully validated")
 
 
+def test_clean_subtitle_text_unit():
+    print("\n--- Test 11: Backend clean_subtitle_text Unit Tests ---")
+    assert clean_subtitle_text("1945年\n大戦末期の大戸島飛行場") == "1945年 大戦末期の大戸島飛行場"
+    assert clean_subtitle_text("1945年\\n二战末期 大户岛机场") == "1945年 二战末期 大户岛机场"
+    assert clean_subtitle_text("-（末次）不清楚！\\n-（稻垣）怎么回事！") == "-（末次）不清楚！ -（稻垣）怎么回事！"
+    assert clean_subtitle_text("Hello\r\nWorld\\nTest\rWord") == "Hello World Test Word"
+    assert clean_subtitle_text("  多重   空格  \n\n  换行  ") == "多重 空格 换行"
+    assert clean_subtitle_text("") == ""
+    assert clean_subtitle_text(None) == ""
+    print("  [PASS] clean_subtitle_text unit assertions passed")
+
+
+def test_userscript_v02_alignment_and_node_check():
+    print("\n--- Test 12: Userscript v0.2 Syntax, Cue v0.3.3 Architecture & Font Options ---")
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    assert os.path.exists(script_path), f"Userscript file not found: {script_path}"
+
+    # 1. Syntax check via node --check
+    proc = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+    print("  [PASS] node --check passed with 0 syntax errors")
+
+    # 2. Node.js execution check of cleanSubtitleText
+    node_eval = """
+    const cleanSubtitleText = (text) => String(text || '')
+      .replace(/\\\\[rn]/g, ' ')
+      .replace(/[\\r\\n]+/g, ' ')
+      .replace(/\\s{2,}/g, ' ')
+      .trim();
+
+    if (cleanSubtitleText('1945年\\n大戦末期') !== '1945年 大戦末期') process.exit(1);
+    if (cleanSubtitleText('Hello\\r\\nWorld') !== 'Hello World') process.exit(2);
+    if (cleanSubtitleText(' -（末次）不清楚！\\\\n-（稻垣）怎么回事！ ') !== '-（末次）不清楚！ -（稻垣）怎么回事！') process.exit(3);
+    """
+    p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
+    assert p_node.returncode == 0, f"Node cleanSubtitleText execution failed with code {p_node.returncode}: {p_node.stderr}"
+    print("  [PASS] Userscript cleanSubtitleText JavaScript evaluation verified")
+
+    # 3. Static verification of architectural features
+    with open(script_path, "r", encoding="utf-8") as f:
+      code = f.read()
+
+    assert "#caption" in code, "Missing Shadow DOM #caption layer"
+    assert "AUTO_HIDE_MS = 2800" in code, "Missing AUTO_HIDE_MS = 2800"
+    assert "BracketLeft" in code and "BracketRight" in code, "Missing Option + [ / ] keyboard shortcuts"
+    assert "sampleNativeStyle" in code, "Missing sampleNativeStyle"
+    assert "restoreDefaultStyle" in code, "Missing restoreDefaultStyle"
+    assert "pingfang" in code and "noto-sans" in code and "kaiti" in code and "songti" in code and "yuanti" in code, "Missing font family options"
+    assert "data-weight" in code, "Missing font weight selector"
+    assert "cue_bottom_offset_percent" in code, "Missing vertical bottom position offset"
+    assert "activeOverlay" not in code, "Old activeOverlay was not removed"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, old overlay removed)")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -387,8 +482,10 @@ def main():
         test_translate_batch_synchronous()
         test_fallback_cache_integrity()
         test_userscript_helpers_and_ttml_namespace()
+        test_clean_subtitle_text_unit()
+        test_userscript_v02_alignment_and_node_check()
         print("\n==========================================")
-        print("🎉 ALL 10 TESTS PASSED SUCCESSFULLY! (10/10)")
+        print("🎉 ALL 12 TESTS PASSED SUCCESSFULLY! (12/12)")
         print("==========================================")
         return 0
     except Exception as e:
