@@ -34,6 +34,26 @@
       .trim();
   }
 
+  // Strip SDH Content (Hearing impaired cues like (Inagaki), (growls), etc.)
+  function stripSdhContent(text) {
+    if (!text) return '';
+    let s = String(text);
+    // 1. 移除全角/半角圆括号、方括号、六角括号内的听力辅助内容（及紧随其后的冒号）
+    s = s.replace(/(?:（[^）]*）|\([^)]*\)|\[[^\]]*\]|【[^】]*】|〔[^〕]*〕|［[^］]*］)\s*[:：]?/g, ' ');
+    // 2. 拆分对话破折号分支，剔除因移除括号而变空的破折号分支
+    const hasDashBranch = /(?:^|\s)[-—–]\s*/.test(s);
+    if (hasDashBranch) {
+      const parts = s
+        .split(/(?:^|\s+)[-—–]\s*/)
+        .map((p) => p.replace(/^[-—–\s]+|[-—–\s]+$/g, '').trim())
+        .filter(Boolean);
+      if (parts.length === 0) return '';
+      if (parts.length === 1) return parts[0].replace(/\s{2,}/g, ' ').trim();
+      return parts.map((p) => `- ${p}`).join(' ').replace(/\s{2,}/g, ' ').trim();
+    }
+    return s.replace(/\s{2,}/g, ' ').trim();
+  }
+
   // ===== Shared Subtitle State =====
   let activeMode = 'ai'; // 'local' | 'ai'
   let activeKey = '';
@@ -133,6 +153,12 @@
   function setBottomOffsetPercent(val) {
     localStorage.setItem('cue_bottom_offset_percent', String(val));
   }
+  function getFilterSdh() {
+    return localStorage.getItem('cue_filter_sdh') !== 'false';
+  }
+  function setFilterSdh(val) {
+    localStorage.setItem('cue_filter_sdh', val ? 'true' : 'false');
+  }
 
   let availableModels = [
     { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low · 极速省流)' },
@@ -216,6 +242,9 @@
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
       <polyline points="7 10 12 15 17 10"/>
       <line x1="12" y1="15" x2="12" y2="3"/>
+    `,
+    filter: `
+      <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
     `
   };
 
@@ -566,7 +595,10 @@
     }
 
     const time = video.currentTime - offset;
-    const text = cleanSubtitleText(findSubtitle(time));
+    let text = cleanSubtitleText(findSubtitle(time));
+    if (getFilterSdh()) {
+      text = stripSdhContent(text);
+    }
 
     if (text !== lastText) {
       // Single-line textContent rendering: eliminates all double lines and layout bugs
@@ -1075,9 +1107,15 @@
 
   function downloadVtt() {
     if (!cues.length) return;
+    const filterSdh = getFilterSdh();
     let out = 'WEBVTT\n\n';
     for (const cue of cues) {
-      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${cleanSubtitleText(cue.text)}\n\n`;
+      let cueText = cleanSubtitleText(cue.text);
+      if (filterSdh) {
+        cueText = stripSdhContent(cueText);
+      }
+      if (!cueText) continue;
+      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${cueText}\n\n`;
     }
     const blob = new Blob([out], { type: 'text/vtt;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1660,6 +1698,11 @@
 
       <div class="divider"></div>
 
+      <button id="btn-toggle-sdh" class="action full">
+        ${icon('filter', 14)} <span>过滤括号听力辅助 (SDH)</span>
+        <span id="sdh-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
+      </button>
+
       <button id="sample" class="action full">
         ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
       </button>
@@ -1752,12 +1795,30 @@
       b.classList.toggle('active', b.dataset.weight === curWeight);
     });
 
+    // SDH Filter state
+    const sdhActive = getFilterSdh();
+    const sdhBadge = $('sdh-status-badge');
+    const sdhBtn = $('btn-toggle-sdh');
+    if (sdhBadge) {
+      sdhBadge.textContent = sdhActive ? '已开启' : '已关闭';
+      sdhBadge.style.color = sdhActive ? '#22c55e' : 'var(--cue-muted)';
+      sdhBadge.style.background = sdhActive ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
+    }
+    if (sdhBtn) {
+      sdhBtn.classList.toggle('active', sdhActive);
+    }
+
     // Status Message text
     $('status').textContent = [
       cues.length ? `已加载 ${cues.length} 条字幕 (${activeMode === 'ai' ? 'AI 翻译' : '本地文件'})` : '尚未载入字幕',
       nativeStyle ? '外观：Netflix 原生样式采样' : '外观：默认样式',
       statusMessage
     ].filter(Boolean).join('\n');
+  }
+
+  function render() {
+    refreshUI();
+    applyCaptionStyle();
   }
 
   // ===== Draggable Panel Implementation =====
@@ -1923,6 +1984,16 @@
     recordActivity();
   };
   $('btn-bottom-up').onclick = () => adjustBottom(2);
+
+  // SDH Toggle
+  $('btn-toggle-sdh').onclick = () => {
+    const next = !getFilterSdh();
+    setFilterSdh(next);
+    lastText = null;
+    render();
+    update();
+    recordActivity();
+  };
 
   // Style Actions
   $('sample').onclick = () => {

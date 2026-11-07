@@ -473,7 +473,56 @@ def test_userscript_v02_alignment_and_node_check():
     assert "caption.textContent = text" in code, "Missing single-line pure text caption.textContent rendering"
     assert "isDragging" in code, "Missing draggable panel implementation"
     assert "clampedFontRatio" in code, "Missing clamped font ratio protection"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed)")
+    assert "stripSdhContent" in code, "Missing stripSdhContent"
+    assert "btn-toggle-sdh" in code, "Missing btn-toggle-sdh button"
+    assert "cue_filter_sdh" in code, "Missing cue_filter_sdh localStorage key"
+    assert "function render()" in code, "Missing render() helper"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter)")
+
+
+def test_sdh_filtering():
+    print("\n--- Test 13: SDH Content Stripping (Netflix Sound Effects & Speaker Tag Filtering) ---")
+    node_eval = r"""
+    function stripSdhContent(text) {
+      if (!text) return '';
+      let s = String(text);
+      s = s.replace(/(?:（[^）]*）|\([^)]*\)|\[[^\]]*\]|【[^】]*】|〔[^〕]*〕|［[^］]*］)\s*[:：]?/g, ' ');
+      const hasDashBranch = /(?:^|\s)[-—–]\s*/.test(s);
+      if (hasDashBranch) {
+        const parts = s
+          .split(/(?:^|\s+)[-—–]\s*/)
+          .map((p) => p.replace(/^[-—–\s]+|[-—–\s]+$/g, '').trim())
+          .filter(Boolean);
+        if (parts.length === 0) return '';
+        if (parts.length === 1) return parts[0].replace(/\\s{2,}/g, ' ').trim();
+        return parts.map((p) => `- ${p}`).join(' ').replace(/\\s{2,}/g, ' ').trim();
+      }
+      return s.replace(/\\s{2,}/g, ' ').trim();
+    }
+
+    const cases = [
+      ['（稻垣）发动机一切正常！', '发动机一切正常！'],
+      ['（平冈恐惧的叫声）', ''],
+      ['-（雄浑咆哮声） -（众人惊恐声）', ''],
+      ['-（咆哮声） -（泷）啊、啊、啊……', '啊、啊、啊……'],
+      ['-（末次）不清楚！ -（稻垣）怎么回事！', '- 不清楚！ - 怎么回事！'],
+      ['（稻垣）：发动机一切正常！', '发动机一切正常！'],
+      ['- [screaming] - Hey, watch out!', 'Hey, watch out!'],
+      ['', ''],
+      [null, '']
+    ];
+
+    for (const [inp, expected] of cases) {
+      const res = stripSdhContent(inp);
+      if (res !== expected) {
+        console.error(`SDH test failed: input=${inp}, expected=${expected}, got=${res}`);
+        process.exit(1);
+      }
+    }
+    """
+    p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
+    assert p_node.returncode == 0, f"Node SDH evaluation failed with code {p_node.returncode}: {p_node.stderr}"
+    print("  [PASS] stripSdhContent node evaluation passed all 9 test cases")
 
 
 def main():
@@ -489,8 +538,9 @@ def main():
         test_userscript_helpers_and_ttml_namespace()
         test_clean_subtitle_text_unit()
         test_userscript_v02_alignment_and_node_check()
+        test_sdh_filtering()
         print("\n==========================================")
-        print("🎉 ALL 12 TESTS PASSED SUCCESSFULLY! (12/12)")
+        print("🎉 ALL 13 TESTS PASSED SUCCESSFULLY! (13/13)")
         print("==========================================")
         return 0
     except Exception as e:
