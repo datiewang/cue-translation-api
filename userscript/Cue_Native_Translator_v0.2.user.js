@@ -85,6 +85,7 @@
   let pollIntervalTimer = null;
   let currentJobStatus = null;
   let translatedResult = null;
+  let episodeVersions = [];
 
   // Settings & Presets
   const DEFAULT_ENDPOINTS = [
@@ -116,6 +117,8 @@
   function setApiToken(val) {
     localStorage.setItem('cue_api_token', val.trim());
   }
+  const getAiApiEndpoint = getApiEndpoint;
+  const getAiApiToken = getApiToken;
   function getSelectedProvider() {
     return localStorage.getItem('cue_selected_provider') || 'agy';
   }
@@ -725,6 +728,7 @@
     if (key !== activeKey) {
       activeKey = key;
       restore();
+      void fetchEpisodeLibrary(key);
     }
 
     const video = getVideo();
@@ -1225,6 +1229,131 @@
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
+  // ===== Stage 6: Episode Version Library =====
+  function formatShortTime(dateStr) {
+    if (!dateStr) return '';
+    try {
+      const str = String(dateStr).trim();
+      const d = new Date(str.includes('T') ? str : str.replace(' ', 'T') + (str.endsWith('Z') ? '' : 'Z'));
+      if (!isNaN(d.getTime())) {
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        const h = String(d.getHours()).padStart(2, '0');
+        const min = String(d.getMinutes()).padStart(2, '0');
+        return `[${m}-${day} ${h}:${min}]`;
+      }
+    } catch (e) {}
+    return `[${String(dateStr).slice(5, 16)}]`;
+  }
+
+  function resolveModelKey(provider, model, effort) {
+    provider = String(provider || 'agy').toLowerCase();
+    model = String(model || '').toLowerCase();
+    effort = String(effort || 'low').toLowerCase();
+    if (provider === 'agy') {
+      return `${model}-${effort}`;
+    } else if (provider === 'codex') {
+      return `codex:${model}:${effort}`;
+    } else if (provider === 'claude') {
+      return `claude:${model}:${effort}`;
+    }
+    return `${provider}:${model}:${effort}`;
+  }
+
+  function findMatchingVersion(provider, model, effort, targetLang) {
+    const normKey = resolveModelKey(provider, model, effort);
+    return episodeVersions.find((v) => {
+      const vTarget = v.targetLanguage || v.target_lang;
+      if (vTarget !== targetLang) return false;
+      if (v.model === normKey) return true;
+      if (v.provider === provider && (v.modelBase === model || v.model === model) && v.effort === effort) return true;
+      return false;
+    });
+  }
+
+  async function fetchEpisodeLibrary(videoId) {
+    if (!videoId || videoId === 'default') {
+      videoId = getKey();
+    }
+    if (!videoId || videoId === 'default') return;
+
+    const endpoint = getApiEndpoint();
+    const token = getApiToken();
+    const localKey = `cue_lib_${videoId}`;
+
+    let localVersions = [];
+    try {
+      const raw = localStorage.getItem(localKey);
+      if (raw) localVersions = JSON.parse(raw);
+      if (!Array.isArray(localVersions)) localVersions = [];
+    } catch (e) {}
+
+    let remoteVersions = [];
+    try {
+      const url = `${endpoint}/library?videoId=${encodeURIComponent(videoId)}&includeCues=1`;
+      const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+      if (token) headers['X-Cue-Token'] = token;
+      const resp = await fetch(url, { headers, mode: 'cors' });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data.versions)) {
+          remoteVersions = data.versions;
+        }
+      }
+    } catch (e) {
+      console.warn('[Cue] fetchEpisodeLibrary remote failed, using local mirror:', e);
+    }
+
+    const map = new Map();
+    for (const v of localVersions) {
+      if (!v) continue;
+      const k = `${v.targetLanguage || 'zh-Hans'}::${v.model || v.displayModel}`;
+      map.set(k, v);
+    }
+    for (const v of remoteVersions) {
+      if (!v) continue;
+      const k = `${v.targetLanguage || 'zh-Hans'}::${v.model || v.displayModel}`;
+      map.set(k, v);
+    }
+
+    const merged = Array.from(map.values()).sort((a, b) => {
+      const ta = new Date((a.updatedAt || a.createdAt || '').replace(' ', 'T')).getTime() || 0;
+      const tb = new Date((b.updatedAt || b.createdAt || '').replace(' ', 'T')).getTime() || 0;
+      return tb - ta;
+    }).slice(0, 3);
+
+    episodeVersions = merged;
+
+    try {
+      localStorage.setItem(localKey, JSON.stringify(merged));
+    } catch (e) {}
+
+    refreshUI();
+  }
+
+  function applyLibraryVersion(ver) {
+    if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) {
+      statusMessage = '该版本无可用字幕数据';
+      refreshUI();
+      return;
+    }
+    cues = ver.cues.map((c, i) => {
+      return {
+        id: c.id || `subtitle${i + 1}`,
+        startSec: parseTimeSeconds(c.start),
+        endSec: parseTimeSeconds(c.end),
+        text: cleanSubtitleText(c.text),
+        origText: cleanSubtitleText(c.origText || '')
+      };
+    });
+    activeMode = 'ai';
+    filename = '本地库 · ' + (ver.displayModel || ver.model) + ' (' + formatShortTime(ver.updatedAt || ver.createdAt) + ')';
+    statusMessage = `已从本地库载入版本：${ver.displayModel || ver.model}`;
+    save();
+    refreshUI();
+    update();
+  }
+
   // ---------------- AI Subtitle Workflow ----------------
   async function startAiTranslation() {
     activeMode = 'ai';
@@ -1274,6 +1403,8 @@
     statusMessage = `正在提交整集翻译（${provider}/${model}(${effort})，共 ${rawCues.length} 条）...`;
     refreshUI();
 
+    const matchingVer = findMatchingVersion(provider, model, effort, targetLang);
+
     const payload = {
       schema: 'cue-job-request-v1',
       videoId: getKey() || 'unknown',
@@ -1283,6 +1414,7 @@
       provider,
       model,
       effort,
+      overwrite: Boolean(matchingVer),
       batchSize: 180,
       concurrency: 2,
       cues: rawCues.map(({ id, startSec, endSec, text }) => ({
@@ -1329,6 +1461,7 @@
         refreshUI();
         save();
         update();
+        void fetchEpisodeLibrary(getKey());
         return;
       }
 
@@ -1375,6 +1508,7 @@
           refreshUI();
           save();
           update();
+          void fetchEpisodeLibrary(getKey());
         } else if (data.status === 'cancelled') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
@@ -1422,7 +1556,7 @@
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
   }
 
-  function downloadVtt() {
+  function downloadVtt(customVer) {
     if (!cues.length) return;
     const filterSdh = getFilterSdh();
     const bilingual = getBilingualMode();
@@ -1447,7 +1581,15 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cue-${getKey()}-${activeMode === 'ai' ? getTargetLanguage() : 'local'}.vtt`;
+    if (customVer) {
+      const vId = customVer.videoId || getKey();
+      const prov = customVer.provider || 'ai';
+      const mod = customVer.modelBase || customVer.model || 'model';
+      const eff = customVer.effort ? `-${customVer.effort}` : '';
+      a.download = `cue-${vId}-${prov}-${mod}${eff}.vtt`;
+    } else {
+      a.download = `cue-${getKey()}-${activeMode === 'ai' ? getTargetLanguage() : 'local'}.vtt`;
+    }
     (document.body || document.documentElement).appendChild(a);
     a.click();
     a.remove();
@@ -1924,6 +2066,23 @@
 
       <!-- MODE 1: AI SUBTITLES -->
       <div id="section-ai-mode">
+        <!-- 0. Episode Version Library Card -->
+        <div id="ai-library-box" hidden style="margin-bottom:10px;padding:8px 9px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.32);border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+            <span id="ai-library-title" style="font-size:11px;font-weight:650;color:#4ade80;">📚 检测到本集已有版本 (1/3)</span>
+            <span style="font-size:9.5px;color:var(--cue-muted);">最多保存3版</span>
+          </div>
+          <select id="ai-library-select" style="margin-bottom:6px;"></select>
+          <div style="display:flex;gap:6px;">
+            <button id="btn-dl-library-version" class="step-button" style="flex:1.2;min-height:28px;font-size:11px;font-weight:650;background:#22c55e;color:#052e16;border-color:#22c55e;" title="直接下载所选历史版本的 .vtt 字幕文件并载入">
+              ⬇️ 直接下载所选版本
+            </button>
+            <button id="btn-apply-library-version" class="step-button" style="flex:1;min-height:28px;font-size:11px;" title="将所选历史版本直接载入当前播放器">
+              ▶️ 仅载入字幕
+            </button>
+          </div>
+        </div>
+
         <!-- 1. Player Native Subtitle Tracks & Manual Capture -->
         <div style="margin-bottom:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
@@ -2200,6 +2359,55 @@
     $('section-ai-mode').hidden = activeMode !== 'ai';
     $('section-local-mode').hidden = activeMode !== 'local';
 
+    // Episode Library UI Rendering
+    const libBox = $('ai-library-box');
+    const libTitle = $('ai-library-title');
+    const libSel = $('ai-library-select');
+    if (libBox) {
+      if (episodeVersions && episodeVersions.length > 0) {
+        libBox.hidden = false;
+        if (libTitle) {
+          libTitle.textContent = `📚 本集已有 ${episodeVersions.length}/3 个版本`;
+        }
+        if (libSel) {
+          const prevVal = libSel.value;
+          libSel.innerHTML = episodeVersions.map((v, idx) => {
+            const timeStr = formatShortTime(v.updatedAt || v.createdAt);
+            const modelStr = v.displayModel || v.model || 'AI Model';
+            const langStr = v.targetLanguage || v.target_lang || 'zh-Hans';
+            const countStr = v.cueCount != null ? v.cueCount : (v.cues ? v.cues.length : 0);
+            return `<option value="${idx}">${timeStr} · ${h(modelStr)} · ${h(langStr)} (${countStr}条)</option>`;
+          }).join('');
+          if (prevVal && libSel.querySelector(`option[value="${prevVal}"]`)) {
+            libSel.value = prevVal;
+          }
+        }
+      } else {
+        libBox.hidden = true;
+      }
+    }
+
+    // Dynamic #btn-start-ai Text
+    const btnStartAi = $('btn-start-ai');
+    if (btnStartAi) {
+      const curProvider = getSelectedProvider();
+      const curModel = getSelectedModel();
+      const curEffort = getSelectedEffort();
+      const curTargetLang = getTargetLanguage();
+      const matching = findMatchingVersion(curProvider, curModel, curEffort, curTargetLang);
+      const span = btnStartAi.querySelector('span');
+      if (matching) {
+        if (span) span.textContent = '🔄 同模型重新翻译 (覆盖旧版)';
+        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>🔄 同模型重新翻译 (覆盖旧版)</span>`;
+      } else if (episodeVersions && episodeVersions.length >= 3) {
+        if (span) span.textContent = '开始 AI 翻译 (满3版将覆盖最早版本)';
+        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>开始 AI 翻译 (满3版将覆盖最早版本)</span>`;
+      } else {
+        if (span) span.textContent = '一键开始全片 AI 翻译';
+        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>一键开始全片 AI 翻译</span>`;
+      }
+    }
+
     // Tracks dropdown
     const tracksSel = $('tracks');
     if (tracksSel) {
@@ -2362,7 +2570,10 @@
     opened = !opened;
     panel.hidden = !opened;
     $('toggle').classList.toggle('active', opened);
-    if (opened) void fetchRemoteModels();
+    if (opened) {
+      void fetchRemoteModels();
+      void fetchEpisodeLibrary(getKey());
+    }
   };
 
   $('close').onclick = closePanel;
@@ -2462,6 +2673,41 @@
     };
   }
 
+  // Episode Library Version Actions
+  if ($('btn-dl-library-version')) {
+    $('btn-dl-library-version').onclick = () => {
+      recordActivity();
+      const sel = $('ai-library-select');
+      const idx = sel ? parseInt(sel.value, 10) : 0;
+      const ver = episodeVersions[idx];
+      if (ver) {
+        applyLibraryVersion(ver);
+        downloadVtt(ver);
+      }
+    };
+  }
+
+  if ($('btn-apply-library-version')) {
+    $('btn-apply-library-version').onclick = () => {
+      recordActivity();
+      const sel = $('ai-library-select');
+      const idx = sel ? parseInt(sel.value, 10) : 0;
+      const ver = episodeVersions[idx];
+      if (ver) {
+        applyLibraryVersion(ver);
+        statusMessage = `已从本地库载入版本：${ver.displayModel || ver.model}`;
+        refreshUI();
+      }
+    };
+  }
+
+  if ($('ai-library-select')) {
+    $('ai-library-select').onchange = () => {
+      recordActivity();
+      refreshUI();
+    };
+  }
+
   // AI Mode Start Button
   $('btn-start-ai').onclick = () => {
     recordActivity();
@@ -2472,6 +2718,7 @@
     $('ai-provider').onchange = (e) => {
       setSelectedProvider(e.target.value);
       renderModelOptions();
+      refreshUI();
       recordActivity();
     };
   }
@@ -2479,18 +2726,21 @@
     $('ai-model').onchange = (e) => {
       setSelectedModel(e.target.value);
       renderEffortOptions();
+      refreshUI();
       recordActivity();
     };
   }
   if ($('ai-effort')) {
     $('ai-effort').onchange = (e) => {
       setSelectedEffort(e.target.value);
+      refreshUI();
       recordActivity();
     };
   }
   if ($('ai-target-lang')) {
     $('ai-target-lang').onchange = (e) => {
       setTargetLanguage(e.target.value);
+      refreshUI();
       recordActivity();
     };
   }
@@ -2622,6 +2872,8 @@
   loadNativeStyle();
   migrateLegacyModelSettings();
   renderProviderOptions();
+  void fetchRemoteModels();
+  void fetchEpisodeLibrary(getKey());
 
   setInterval(update, 100);
   setInterval(updateControls, 150);

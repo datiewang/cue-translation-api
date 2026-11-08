@@ -195,6 +195,27 @@ def init_db():
         );
         """)
 
+        # Episode version library table
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS episode_library (
+            version_id TEXT PRIMARY KEY,
+            video_id TEXT NOT NULL,
+            source_fingerprint TEXT,
+            source_lang TEXT,
+            target_lang TEXT NOT NULL,
+            model_key TEXT NOT NULL,
+            provider TEXT,
+            model_base TEXT,
+            effort TEXT,
+            display_model TEXT,
+            cue_count INTEGER DEFAULT 0,
+            cues_json TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(video_id, target_lang, model_key)
+        );
+        """)
+
         # Clean existing rows in cue_item_cache
         cur.execute("SELECT text_hash, source_lang, target_lang, model, translated_text FROM cue_item_cache WHERE translated_text LIKE '%\n%' OR translated_text LIKE '%\r%' OR translated_text LIKE '%\\n%' OR translated_text LIKE '%\\r%';")
         dirty_items = cur.fetchall()
@@ -262,6 +283,61 @@ def init_db():
                     cur.execute("UPDATE jobs SET translations_json=? WHERE job_id=?", (new_json, row["job_id"]))
             except Exception as e:
                 logger.warning(f"Error cleaning jobs row: {e}")
+
+        # Seed historical version for videoId = "81767635" in episode_library if missing or partial
+        cur.execute("SELECT cue_count FROM episode_library WHERE video_id = '81767635' LIMIT 1;")
+        row_seed = cur.fetchone()
+        if not row_seed or row_seed["cue_count"] < 1700:
+            inputs_dir = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs")
+            if os.path.isdir(inputs_dir):
+                input_files = sorted([f for f in os.listdir(inputs_dir) if f.startswith("cue-input-") and f.endswith(".json")])
+                if input_files:
+                    all_raw_cues = []
+                    for f in input_files:
+                        with open(os.path.join(inputs_dir, f), "r", encoding="utf-8") as fp:
+                            all_raw_cues.extend(json.load(fp).get("cues", []))
+
+                    trans_map = {}
+                    cur.execute("SELECT translations_json FROM batch_cache WHERE model='gemini-3.8-flash-low';")
+                    for (t_json,) in cur.fetchall():
+                        try:
+                            for item in json.loads(t_json):
+                                if isinstance(item, dict) and "id" in item and "text" in item:
+                                    trans_map[item["id"]] = clean_subtitle_text(item["text"])
+                        except Exception:
+                            pass
+
+                    assembled = []
+                    for c in all_raw_cues:
+                        cid = c["id"]
+                        clean_orig = clean_subtitle_text(c.get("text", ""))
+                        if cid in trans_map:
+                            t_text = trans_map[cid]
+                        else:
+                            h = compute_sha256(clean_orig)
+                            cur.execute("SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND model='gemini-3.8-flash-low'", (h,))
+                            r = cur.fetchone()
+                            t_text = clean_subtitle_text(r["translated_text"]) if r and r["translated_text"] else clean_orig
+                        assembled.append({
+                            "id": cid,
+                            "start": c.get("start", ""),
+                            "end": c.get("end", ""),
+                            "text": t_text,
+                            "origText": clean_orig
+                        })
+
+                    if assembled:
+                        cur.execute("""
+                            INSERT OR REPLACE INTO episode_library (
+                                version_id, video_id, source_fingerprint, source_lang, target_lang,
+                                model_key, provider, model_base, effort, display_model,
+                                cue_count, cues_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        """, (
+                            f"ver_{secrets.token_hex(8)}", "81767635", compute_cues_sha256(all_raw_cues),
+                            "ja", "zh-Hans", "gemini-3.8-flash-low", "agy", "gemini-3.8-flash", "low",
+                            "agy/gemini-3.8-flash(low)", len(assembled), json.dumps(assembled, ensure_ascii=False)
+                        ))
 
         conn.commit()
     finally:
@@ -1008,7 +1084,7 @@ def execute_translation_engine(prompt: str, model, proc_tracker: ProcTracker = N
         return call_agy_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
 
 
-def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model, proc_tracker: ProcTracker = None, cancel_check=None):
+def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model, proc_tracker: ProcTracker = None, cancel_check=None, overwrite: bool = False):
     if not cues:
         return []
     
@@ -1022,27 +1098,30 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     if cancel_check and cancel_check():
         raise InterruptedError("Job cancelled before translation started")
 
-    # Check cue_item_cache for exact hits first
+    # Check cue_item_cache for exact hits first (skip if overwrite=True)
     conn = get_db_connection()
     cached_map = {}
-    try:
-        cur = conn.cursor()
-        for cue in cues:
-            thash = compute_sha256(cue.get("text", ""))
-            cur.execute(
-                "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
-                (thash, source_lang, target_lang, cache_model_key)
-            )
-            row = cur.fetchone()
-            if (not row or row["translated_text"] is None) and cache_model_key.startswith("codex:gpt-6-astra:"):
+    if not overwrite:
+        try:
+            cur = conn.cursor()
+            for cue in cues:
+                thash = compute_sha256(cue.get("text", ""))
                 cur.execute(
                     "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
-                    (thash, source_lang, target_lang, "gpt-6-astra")
+                    (thash, source_lang, target_lang, cache_model_key)
                 )
                 row = cur.fetchone()
-            if row and row["translated_text"] is not None:
-                cached_map[cue["id"]] = clean_subtitle_text(row["translated_text"])
-    finally:
+                if (not row or row["translated_text"] is None) and cache_model_key.startswith("codex:gpt-6-astra:"):
+                    cur.execute(
+                        "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
+                        (thash, source_lang, target_lang, "gpt-6-astra")
+                    )
+                    row = cur.fetchone()
+                if row and row["translated_text"] is not None:
+                    cached_map[cue["id"]] = clean_subtitle_text(row["translated_text"])
+        finally:
+            conn.close()
+    else:
         conn.close()
 
     uncached_cues = [c for c in cues if c["id"] not in cached_map]
@@ -1152,8 +1231,97 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     return final_translations
 
 
+def save_episode_version(video_id, source_fingerprint, source_lang, target_lang, model_spec, raw_cues, translations):
+    """
+    Saves or overwrites an episode translation version in episode_library.
+    Enforces maximum 3 versions per video_id, auto-pruning older versions.
+    """
+    if not video_id or str(video_id).strip().lower() in ("", "unknown", "none"):
+        video_id = str(source_fingerprint)[:16] if source_fingerprint else "unknown"
+    else:
+        video_id = str(video_id).strip()
+
+    spec = model_spec if isinstance(model_spec, ModelSpec) else resolve_model_spec(model_spec)
+    display_model = f"{spec.provider}/{spec.model_base}({spec.effort})"
+    model_key = spec.cache_model_key
+
+    # Build translation lookup map
+    trans_map = {}
+    if translations and isinstance(translations, list):
+        for item in translations:
+            if isinstance(item, dict) and "id" in item:
+                trans_map[item["id"]] = clean_subtitle_text(str(item.get("text", "")))
+
+    assembled_cues = []
+    if raw_cues and isinstance(raw_cues, list):
+        for c in raw_cues:
+            cid = c.get("id", "")
+            orig_text = clean_subtitle_text(c.get("origText") or c.get("text", ""))
+            trans_text = trans_map.get(cid) or orig_text
+            assembled_cues.append({
+                "id": cid,
+                "start": c.get("start", ""),
+                "end": c.get("end", ""),
+                "text": trans_text,
+                "origText": orig_text
+            })
+    cue_count = len(assembled_cues)
+    cues_json = json.dumps(assembled_cues, ensure_ascii=False)
+    version_id = f"ver_{secrets.token_hex(8)}"
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO episode_library (
+                version_id, video_id, source_fingerprint, source_lang, target_lang,
+                model_key, provider, model_base, effort, display_model,
+                cue_count, cues_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT(video_id, target_lang, model_key) DO UPDATE SET
+                source_fingerprint = excluded.source_fingerprint,
+                source_lang = excluded.source_lang,
+                provider = excluded.provider,
+                model_base = excluded.model_base,
+                effort = excluded.effort,
+                display_model = excluded.display_model,
+                cue_count = excluded.cue_count,
+                cues_json = excluded.cues_json,
+                updated_at = CURRENT_TIMESTAMP;
+        """, (
+            version_id, video_id, source_fingerprint or "", source_lang or "ja", target_lang,
+            model_key, spec.provider, spec.model_base, spec.effort, display_model,
+            cue_count, cues_json
+        ))
+
+        # Enforce maximum 3 versions per video_id
+        cur.execute("""
+            DELETE FROM episode_library
+            WHERE video_id = ? AND version_id NOT IN (
+                SELECT version_id FROM episode_library
+                WHERE video_id = ?
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT 3
+            );
+        """, (video_id, video_id))
+
+        conn.commit()
+
+        cur.execute("""
+            SELECT version_id FROM episode_library
+            WHERE video_id = ? AND target_lang = ? AND model_key = ?;
+        """, (video_id, target_lang, model_key))
+        r = cur.fetchone()
+        return r["version_id"] if r else version_id
+    except Exception as e:
+        logger.error(f"Failed to save episode version for videoId {video_id}: {e}", exc_info=True)
+        return None
+    finally:
+        conn.close()
+
+
 class Job:
-    def __init__(self, job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues):
+    def __init__(self, job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False):
         self.id = job_id
         self.video_id = video_id
         self.source_fingerprint = source_fingerprint
@@ -1161,6 +1329,7 @@ class Job:
         self.target_lang = target_lang
         self.model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         self.model = self.model_spec.cache_model_key
+        self.overwrite = overwrite
         self.batch_size = max(50, min(250, batch_size))
         self.concurrency = max(1, min(3, concurrency))
         self.cues = cues
@@ -1328,45 +1497,48 @@ class JobManager:
             conn.close()
         return None
 
-    def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues):
+    def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False):
         model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         # 1. Deduplication check
-        existing = self.find_active_job(source_fingerprint, target_lang, model_spec.cache_model_key)
-        if existing:
-            logger.info(f"Reusing existing active job {existing.id} for fingerprint {source_fingerprint[:12]}...")
-            return existing
+        if not overwrite:
+            existing = self.find_active_job(source_fingerprint, target_lang, model_spec.cache_model_key)
+            if existing:
+                logger.info(f"Reusing existing active job {existing.id} for fingerprint {source_fingerprint[:12]}...")
+                return existing
 
         job_id = f"job_{secrets.token_hex(8)}"
-        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model_spec, batch_size, concurrency, cues)
+        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model_spec, batch_size, concurrency, cues, overwrite=overwrite)
 
         # 2. Check batch cache
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            all_cached = True
-            for b in job.batches:
-                cur.execute("""
-                    SELECT translations_json FROM batch_cache
-                    WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
-                """, (job.source_fingerprint, job.target_lang, job.model, b["index"], b["sha256"]))
-                row = cur.fetchone()
-                if (not row or not row["translations_json"]) and job.model.startswith("codex:gpt-6-astra:"):
+        all_cached = False
+        if not overwrite:
+            conn = get_db_connection()
+            try:
+                cur = conn.cursor()
+                all_cached = True
+                for b in job.batches:
                     cur.execute("""
                         SELECT translations_json FROM batch_cache
                         WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
-                    """, (job.source_fingerprint, job.target_lang, "gpt-6-astra", b["index"], b["sha256"]))
+                    """, (job.source_fingerprint, job.target_lang, job.model, b["index"], b["sha256"]))
                     row = cur.fetchone()
-                if row and row["translations_json"]:
-                    b["translations"] = json.loads(row["translations_json"])
-                    b["completed"] = True
-                    b["cached"] = True
-                    job.completed_batches += 1
-                    job.cached_batches += 1
-                    job.completed_cues += len(b["cues"])
-                else:
-                    all_cached = False
-        finally:
-            conn.close()
+                    if (not row or not row["translations_json"]) and job.model.startswith("codex:gpt-6-astra:"):
+                        cur.execute("""
+                            SELECT translations_json FROM batch_cache
+                            WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                        """, (job.source_fingerprint, job.target_lang, "gpt-6-astra", b["index"], b["sha256"]))
+                        row = cur.fetchone()
+                    if row and row["translations_json"]:
+                        b["translations"] = json.loads(row["translations_json"])
+                        b["completed"] = True
+                        b["cached"] = True
+                        job.completed_batches += 1
+                        job.cached_batches += 1
+                        job.completed_cues += len(b["cues"])
+                    else:
+                        all_cached = False
+            finally:
+                conn.close()
 
         with self.lock:
             self._prune_old_jobs()
@@ -1381,6 +1553,15 @@ class JobManager:
             for b in job.batches:
                 job.all_translations.extend(b["translations"])
             job.persist_to_db()
+            save_episode_version(
+                video_id=job.video_id,
+                source_fingerprint=job.source_fingerprint,
+                source_lang=job.source_lang,
+                target_lang=job.target_lang,
+                model_spec=job.model_spec,
+                raw_cues=job.cues,
+                translations=job.all_translations
+            )
             return job
 
         job.status = "running"
@@ -1417,7 +1598,8 @@ class JobManager:
                     target_lang=job.target_lang,
                     model=job.model_spec,
                     proc_tracker=proc_tracker,
-                    cancel_check=lambda: job.cancel_requested.is_set()
+                    cancel_check=lambda: job.cancel_requested.is_set(),
+                    overwrite=job.overwrite
                 )
                 if job.cancel_requested.is_set():
                     return
@@ -1497,6 +1679,15 @@ class JobManager:
                 job.elapsed_ms = int((time.time() - job.start_time) * 1000)
                 job.message = f"翻译完成（共 {job.total_cues} 条）"
             job.persist_to_db()
+            save_episode_version(
+                video_id=job.video_id,
+                source_fingerprint=job.source_fingerprint,
+                source_lang=job.source_lang,
+                target_lang=job.target_lang,
+                model_spec=job.model_spec,
+                raw_cues=job.cues,
+                translations=job.all_translations
+            )
             logger.info(f"Job {job.id} completed successfully in {job.elapsed_ms / 1000:.1f}s")
         finally:
             worker_pool.shutdown(wait=False)
@@ -1607,6 +1798,105 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, get_model_registry())
             return
 
+        # GET /v1/library?videoId=<videoId>[&includeCues=1]
+        if normalized_path == "/v1/library":
+            video_id = query_params.get("videoId", [None])[0]
+            if not video_id:
+                self._send_json(400, {"error": "Missing videoId parameter"})
+                return
+
+            include_cues = query_params.get("includeCues", ["0"])[0] == "1"
+
+            conn = get_db_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT version_id, video_id, source_fingerprint, source_lang, target_lang,
+                           model_key, provider, model_base, effort, display_model,
+                           cue_count, cues_json, created_at, updated_at
+                    FROM episode_library
+                    WHERE video_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 3;
+                """, (video_id,))
+                rows = cur.fetchall()
+                versions = []
+                for r in rows:
+                    v_item = {
+                        "versionId": r["version_id"],
+                        "videoId": r["video_id"],
+                        "sourceFingerprint": r["source_fingerprint"] or "",
+                        "sourceLanguage": r["source_lang"] or "ja",
+                        "targetLanguage": r["target_lang"],
+                        "model": r["model_key"],
+                        "provider": r["provider"] or "",
+                        "modelBase": r["model_base"] or "",
+                        "effort": r["effort"] or "",
+                        "displayModel": r["display_model"] or r["model_key"],
+                        "cueCount": r["cue_count"],
+                        "createdAt": str(r["created_at"]),
+                        "updatedAt": str(r["updated_at"])
+                    }
+                    if include_cues:
+                        try:
+                            v_item["cues"] = json.loads(r["cues_json"])
+                        except Exception:
+                            v_item["cues"] = []
+                    versions.append(v_item)
+
+                self._send_json(200, {
+                    "videoId": video_id,
+                    "maxVersions": 3,
+                    "count": len(versions),
+                    "versions": versions
+                })
+            finally:
+                conn.close()
+            return
+
+        # GET /v1/library/{version_id}
+        m_lib = re.match(r"^/v1/library/([^/?#]+)$", normalized_path)
+        if m_lib:
+            version_id = m_lib.group(1)
+            conn = get_db_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT version_id, video_id, source_fingerprint, source_lang, target_lang,
+                           model_key, provider, model_base, effort, display_model,
+                           cue_count, cues_json, created_at, updated_at
+                    FROM episode_library
+                    WHERE version_id = ?;
+                """, (version_id,))
+                r = cur.fetchone()
+                if not r:
+                    self._send_json(404, {"error": f"Version {version_id} not found"})
+                    return
+                cues = []
+                try:
+                    cues = json.loads(r["cues_json"])
+                except Exception:
+                    pass
+                self._send_json(200, {
+                    "versionId": r["version_id"],
+                    "videoId": r["video_id"],
+                    "sourceFingerprint": r["source_fingerprint"] or "",
+                    "sourceLanguage": r["source_lang"] or "ja",
+                    "targetLanguage": r["target_lang"],
+                    "model": r["model_key"],
+                    "provider": r["provider"] or "",
+                    "modelBase": r["model_base"] or "",
+                    "effort": r["effort"] or "",
+                    "displayModel": r["display_model"] or r["model_key"],
+                    "cueCount": r["cue_count"],
+                    "cues": cues,
+                    "createdAt": str(r["created_at"]),
+                    "updatedAt": str(r["updated_at"])
+                })
+            finally:
+                conn.close()
+            return
+
         # GET /v1/jobs/{job_id}
         m = re.match(r"^/v1/jobs/([^/?#]+)$", normalized_path)
         if m:
@@ -1703,6 +1993,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             if not source_fingerprint:
                 source_fingerprint = compute_cues_sha256(cues)
 
+            overwrite = bool(req_body.get("overwrite", False))
+
             job = JOB_MANAGER.create_job(
                 video_id=video_id,
                 source_fingerprint=source_fingerprint,
@@ -1711,7 +2003,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 model=model_spec,
                 batch_size=batch_size,
                 concurrency=concurrency,
-                cues=cues
+                cues=cues,
+                overwrite=overwrite
             )
 
             status_code = 200 if job.status == "completed" else 201

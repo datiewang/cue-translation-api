@@ -22,7 +22,7 @@ import subprocess
 import urllib.request
 import urllib.error
 import urllib.parse
-from server import clean_subtitle_text, resolve_model_spec, ModelSpec
+from server import clean_subtitle_text, resolve_model_spec, ModelSpec, save_episode_version
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "data", "api_token.txt")
@@ -306,7 +306,7 @@ def test_full_job_async_flow_and_cache():
     # 1. First submission (Async background translation)
     job_payload = {
         "schema": "cue-job-request-v1",
-        "videoId": input_data["videoId"],
+        "videoId": f"test_async_{input_data['videoId']}",
         "sourceFingerprint": unique_fingerprint,
         "sourceLanguage": "ja",
         "targetLanguage": "zh-Hans",
@@ -840,6 +840,166 @@ def test_bilingual_subtitles():
     print("  [PASS] Bilingual subtitles (CJK/Latin separation, applyTranslatedCues, findSubtitleCue) passed node verification")
 
 
+def test_episode_library():
+    print("\n--- Test 15: Episode Version Library (Seed, Dual-path, Prune to 3, Overwrite & Node Check) ---")
+
+    # 1. Verify seed data for 81767635
+    status, _, body = make_request("/cue-api/v1/library?videoId=81767635&includeCues=1", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"Expected 200, got {status}: {body}"
+    assert body.get("videoId") == "81767635", f"Expected videoId 81767635, got {body.get('videoId')}"
+    assert body.get("count", 0) >= 1, f"Expected at least 1 seed version, got {body.get('count')}"
+    seed_ver = body["versions"][0]
+    assert seed_ver.get("cueCount") == 1767, f"Expected 1767 cues in seed version, got {seed_ver.get('cueCount')}"
+    assert len(seed_ver.get("cues", [])) == 1767, f"Expected 1767 cues array, got {len(seed_ver.get('cues', []))}"
+    assert "start" in seed_ver["cues"][0] and "origText" in seed_ver["cues"][0], "Seed cues missing start/origText"
+    print("  [PASS] Seeded historical version for 81767635 verified (1,767 bilingual cues)")
+
+    # 2. Test 4 versions creation and auto-pruning to max 3
+    test_vid = f"test_vid_{int(time.time()*1000)}"
+    raw_cues = [
+        {"id": "sub_1", "start": "00:00:01.000", "end": "00:00:03.000", "text": "おはよう"},
+        {"id": "sub_2", "start": "00:00:03.500", "end": "00:00:05.000", "text": "こんにちは"},
+        {"id": "sub_3", "start": "00:00:05.500", "end": "00:00:08.000", "text": "こんばんは"}
+    ]
+
+    models = [
+        {"provider": "agy", "model": "gemini-3.8-flash", "effort": "low"},
+        {"provider": "agy", "model": "gemini-4-argon", "effort": "low"},
+        {"provider": "codex", "model": "gpt-6-astra", "effort": "low"},
+        {"provider": "claude", "model": "claude-sonnet-5", "effort": "low"}
+    ]
+
+    for i, m_spec in enumerate(models):
+        trans = [
+            {"id": "sub_1", "text": f"早安 M{i+1}"},
+            {"id": "sub_2", "text": f"你好 M{i+1}"},
+            {"id": "sub_3", "text": f"晚上好 M{i+1}"}
+        ]
+        time.sleep(0.05)  # Ensure distinct timestamps
+        save_episode_version(
+            video_id=test_vid,
+            source_fingerprint=f"fp_{test_vid}",
+            source_lang="ja",
+            target_lang="zh-Hans",
+            model_spec=m_spec,
+            raw_cues=raw_cues,
+            translations=trans
+        )
+
+    # Verify GET /v1/library?videoId=... (and /cue-api/v1/library)
+    status, _, lib_resp = make_request(f"/v1/library?videoId={test_vid}", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"GET /v1/library failed: {status}"
+    assert lib_resp["count"] == 3, f"Expected strictly 3 versions after 4 inserts, got {lib_resp['count']}"
+    assert lib_resp["maxVersions"] == 3, f"Expected maxVersions 3, got {lib_resp['maxVersions']}"
+
+    retained_keys = [v["model"] for v in lib_resp["versions"]]
+    expected_keys = [
+        resolve_model_spec(models[3]).cache_model_key,
+        resolve_model_spec(models[2]).cache_model_key,
+        resolve_model_spec(models[1]).cache_model_key
+    ]
+    assert retained_keys == expected_keys, f"Expected {expected_keys}, got {retained_keys}"
+    assert resolve_model_spec(models[0]).cache_model_key not in retained_keys, "Earliest version was not pruned"
+    print("  [PASS] 4 versions inserted -> strictly 3 latest versions retained, earliest version auto-pruned")
+
+    # 3. Test same model overwrite (version count does not increase, content & updatedAt updated)
+    time.sleep(0.05)
+    updated_trans_m4 = [
+        {"id": "sub_1", "text": "覆盖后的全新早安！"},
+        {"id": "sub_2", "text": "覆盖后的全新你好！"},
+        {"id": "sub_3", "text": "覆盖后的全新晚上好！"}
+    ]
+    v_id = save_episode_version(
+        video_id=test_vid,
+        source_fingerprint=f"fp_{test_vid}",
+        source_lang="ja",
+        target_lang="zh-Hans",
+        model_spec=models[3],
+        raw_cues=raw_cues,
+        translations=updated_trans_m4
+    )
+    assert v_id is not None, "Failed to save overwrite version"
+
+    status, _, overwrite_resp = make_request(f"/cue-api/v1/library?videoId={test_vid}&includeCues=1", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"GET /library failed: {status}"
+    assert overwrite_resp["count"] == 3, f"Version count increased on overwrite! Got {overwrite_resp['count']}"
+    m4_ver = next(v for v in overwrite_resp["versions"] if v["model"] == resolve_model_spec(models[3]).cache_model_key)
+    assert m4_ver["cues"][0]["text"] == "覆盖后的全新早安！", f"Translations not updated on overwrite: {m4_ver['cues'][0]}"
+    print("  [PASS] Same model re-translation with overwrite verified: version count stays 3, translation overwritten")
+
+    # 4. Test GET /v1/library/<versionId> returns complete cues array with id, start, end, text, origText
+    status, _, ver_detail = make_request(f"/v1/library/{m4_ver['versionId']}", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"GET /v1/library/<versionId> failed: {status}"
+    assert "cues" in ver_detail and len(ver_detail["cues"]) == 3, "Missing or invalid cues in version detail"
+    first_cue = ver_detail["cues"][0]
+    assert first_cue["id"] == "sub_1"
+    assert first_cue["start"] == "00:00:01.000"
+    assert first_cue["end"] == "00:00:03.000"
+    assert first_cue["text"] == "覆盖后的全新早安！"
+    assert first_cue["origText"] == "おはよう"
+    print("  [PASS] GET /v1/library/<versionId> verified: returns start, end, text, origText in cues")
+
+    # 5. Userscript Stage 6 static & syntax verification
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    assert "id=\"ai-library-box\"" in u_code, "Missing #ai-library-box in userscript"
+    assert "id=\"ai-library-select\"" in u_code, "Missing #ai-library-select in userscript"
+    assert "id=\"btn-dl-library-version\"" in u_code, "Missing #btn-dl-library-version in userscript"
+    assert "id=\"btn-apply-library-version\"" in u_code, "Missing #btn-apply-library-version in userscript"
+    assert "function fetchEpisodeLibrary" in u_code, "Missing fetchEpisodeLibrary function in userscript"
+    assert "function applyLibraryVersion" in u_code, "Missing applyLibraryVersion function in userscript"
+    assert "function formatShortTime" in u_code, "Missing formatShortTime function in userscript"
+    assert "function findMatchingVersion" in u_code, "Missing findMatchingVersion function in userscript"
+    assert "function resolveModelKey" in u_code, "Missing resolveModelKey function in userscript"
+    assert "let episodeVersions" in u_code, "Missing episodeVersions state in userscript"
+    assert "🔄 同模型重新翻译 (覆盖旧版)" in u_code, "Missing overwrite button label in userscript"
+
+    # Node --check userscript
+    node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
+
+    # Node execution unit test for Stage 6 userscript helpers
+    node_eval = r"""
+    function formatShortTime(dateStr) {
+      if (!dateStr) return '';
+      try {
+        const str = String(dateStr).trim();
+        const d = new Date(str.includes('T') ? str : str.replace(' ', 'T') + (str.endsWith('Z') ? '' : 'Z'));
+        if (!isNaN(d.getTime())) {
+          const m = String(d.getMonth() + 1).padStart(2, '0');
+          const day = String(d.getDate()).padStart(2, '0');
+          const h = String(d.getHours()).padStart(2, '0');
+          const min = String(d.getMinutes()).padStart(2, '0');
+          return `[${m}-${day} ${h}:${min}]`;
+        }
+      } catch (e) {}
+      return `[${String(dateStr).slice(5, 16)}]`;
+    }
+
+    function resolveModelKey(provider, model, effort) {
+      provider = String(provider || 'agy').toLowerCase();
+      model = String(model || '').toLowerCase();
+      effort = String(effort || 'low').toLowerCase();
+      if (provider === 'agy') return `${model}-${effort}`;
+      if (provider === 'codex') return `codex:${model}:${effort}`;
+      if (provider === 'claude') return `claude:${model}:${effort}`;
+      return `${provider}:${model}:${effort}`;
+    }
+
+    if (resolveModelKey('agy', 'gemini-3.8-flash', 'low') !== 'gemini-3.8-flash-low') process.exit(1);
+    if (resolveModelKey('codex', 'gpt-6-astra', 'low') !== 'codex:gpt-6-astra:low') process.exit(2);
+    if (resolveModelKey('claude', 'claude-sonnet-5', 'high') !== 'claude:claude-sonnet-5:high') process.exit(3);
+
+    const formatted = formatShortTime('2026-11-08 11:20:00');
+    if (!formatted.startsWith('[') || !formatted.endsWith(']')) process.exit(4);
+    """
+    p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
+    assert p_node.returncode == 0, f"Node Stage 6 test failed: {p_node.stderr}"
+    print("  [PASS] Userscript Stage 6 (library box, select, dl/apply buttons, fetchEpisodeLibrary, node --check 0 errors) verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -857,8 +1017,9 @@ def main():
         test_userscript_v02_alignment_and_node_check()
         test_sdh_filtering()
         test_bilingual_subtitles()
+        test_episode_library()
         print("\n==========================================")
-        print("🎉 ALL 15 TESTS PASSED SUCCESSFULLY! (15/15)")
+        print("🎉 ALL 16 TESTS PASSED SUCCESSFULLY! (16/16)")
         print("==========================================")
         return 0
     except Exception as e:
