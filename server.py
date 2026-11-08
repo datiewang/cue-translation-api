@@ -50,6 +50,7 @@ MAX_IN_MEMORY_JOBS = 50
 
 AGY_PATH = os.path.expanduser("~/.local/bin/agy")
 CODEX_PATH = os.path.expanduser("~/.local/bin/codex")
+CLAUDE_PATH = os.path.expanduser("~/.local/bin/claude")
 
 if not os.path.exists(AGY_PATH):
     which_agy = shutil.which("agy")
@@ -60,6 +61,11 @@ if not os.path.exists(CODEX_PATH):
     which_codex = shutil.which("codex")
     if which_codex:
         CODEX_PATH = which_codex
+
+if not os.path.exists(CLAUDE_PATH):
+    which_claude = shutil.which("claude")
+    if which_claude:
+        CLAUDE_PATH = which_claude
 
 
 def get_or_create_token():
@@ -284,78 +290,423 @@ class ProcTracker:
         self.proc = None
 
 
+class ModelSpec(dict):
+    def __init__(self, provider: str, model_base: str, effort: str, cache_model_key: str):
+        super().__init__(
+            provider=provider,
+            model_base=model_base,
+            model=model_base,
+            modelBase=model_base,
+            effort=effort,
+            cache_key=cache_model_key,
+            cache_model_key=cache_model_key
+        )
+        self.provider = provider
+        self.model_base = model_base
+        self.model = model_base
+        self.modelBase = model_base
+        self.effort = effort
+        self.cache_key = cache_model_key
+        self.cache_model_key = cache_model_key
+
+
+def resolve_model_spec(req_data) -> ModelSpec:
+    """
+    Resolves and normalizes (provider, model_base, effort, cache_model_key).
+    Supports dict with provider/model/effort fields or legacy single model string.
+    Cache key compatibility:
+      - agy: f"{model_base}-{effort}" (e.g. gemini-3.8-flash-low)
+      - codex: f"codex:{model_base}:{effort}"
+      - claude: f"claude:{model_base}:{effort}"
+    """
+    if isinstance(req_data, ModelSpec):
+        return req_data
+
+    provider = None
+    raw_model = None
+    raw_effort = None
+
+    if isinstance(req_data, dict):
+        provider = req_data.get("provider")
+        raw_model = req_data.get("model") or req_data.get("modelBase")
+        raw_effort = req_data.get("effort")
+    elif isinstance(req_data, str):
+        raw_model = req_data
+    elif req_data is None:
+        raw_model = "gemini-3.8-flash-low"
+    else:
+        raw_model = str(req_data)
+
+    if provider:
+        provider = str(provider).strip().lower()
+    if raw_model:
+        raw_model = str(raw_model).strip()
+    if raw_effort:
+        raw_effort = str(raw_effort).strip().lower()
+
+    # Determine provider if not explicitly given
+    if not provider:
+        if not raw_model:
+            provider = "agy"
+            raw_model = "gemini-3.8-flash"
+            raw_effort = "low"
+        elif raw_model.startswith("codex:"):
+            provider = "codex"
+            parts = raw_model.split(":")
+            raw_model = parts[1] if len(parts) > 1 else "gpt-6.1-sol"
+            if not raw_effort and len(parts) > 2:
+                raw_effort = parts[2]
+        elif raw_model.startswith("claude:"):
+            provider = "claude"
+            parts = raw_model.split(":")
+            raw_model = parts[1] if len(parts) > 1 else "claude-sonnet-5"
+            if not raw_effort and len(parts) > 2:
+                raw_effort = parts[2]
+        elif (raw_model.startswith("gpt-6") or raw_model.startswith("gpt-5.6")):
+            provider = "codex"
+        elif raw_model in ("claude-sonnet-5", "claude-opus-5", "claude-fable-5-1", "claude-haiku-4-5") or (
+            raw_model.startswith("claude-") and not raw_model.startswith("claude-sonnet-5-5") and not raw_model.startswith("claude-opus-5-5")
+        ):
+            provider = "claude"
+        else:
+            provider = "agy"
+
+    # Normalize per provider
+    if provider == "agy":
+        model_base = raw_model or "gemini-3.8-flash"
+        effort = raw_effort
+        # Check if model_base has suffix -low / -medium / -high
+        m = re.match(r"^(.*?)-(low|medium|high)$", model_base, re.IGNORECASE)
+        if m:
+            model_base = m.group(1)
+            if not effort:
+                effort = m.group(2).lower()
+        if not effort:
+            effort = "medium" if model_base == "gpt-oss-120b" else "low"
+        cache_model_key = f"{model_base}-{effort}"
+
+    elif provider == "codex":
+        model_base = raw_model or "gpt-6.1-sol"
+        effort = raw_effort
+        if ":" in model_base:
+            parts = model_base.split(":")
+            if parts[0] == "codex":
+                model_base = parts[1] if len(parts) > 1 else "gpt-6.1-sol"
+                if not effort and len(parts) > 2:
+                    effort = parts[2]
+            else:
+                model_base = parts[0]
+                if not effort and len(parts) > 1:
+                    effort = parts[1]
+        if not effort:
+            effort = "low"
+        cache_model_key = f"codex:{model_base}:{effort}"
+
+    elif provider == "claude":
+        model_base = raw_model or "claude-sonnet-5"
+        effort = raw_effort
+        if ":" in model_base:
+            parts = model_base.split(":")
+            if parts[0] == "claude":
+                model_base = parts[1] if len(parts) > 1 else "claude-sonnet-5"
+                if not effort and len(parts) > 2:
+                    effort = parts[2]
+            else:
+                model_base = parts[0]
+                if not effort and len(parts) > 1:
+                    effort = parts[1]
+        if not effort:
+            effort = "low"
+        cache_model_key = f"claude:{model_base}:{effort}"
+
+    else:
+        provider = "agy"
+        model_base = raw_model or "gemini-3.8-flash"
+        effort = raw_effort or "low"
+        cache_model_key = f"{model_base}-{effort}"
+
+    return ModelSpec(provider=provider, model_base=model_base, effort=effort, cache_model_key=cache_model_key)
+
+
 def get_model_registry():
     agy_ok = os.path.exists(AGY_PATH) and os.access(AGY_PATH, os.X_OK)
     codex_ok = os.path.exists(CODEX_PATH) and os.access(CODEX_PATH, os.X_OK)
+    claude_ok = os.path.exists(CLAUDE_PATH) and os.access(CLAUDE_PATH, os.X_OK)
     
     agy_status = "ok" if agy_ok else "not_installed"
     codex_status = "ok" if codex_ok else "not_installed"
-    
+    claude_status = "ok" if claude_ok else "not_installed"
+
+    # Provider 1: agy - Antigravity (Google AI)
+    agy_models = [
+        {
+            "id": "gemini-3.8-flash",
+            "name": "Gemini 3.8 Flash",
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "low",
+            "description": "极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
+        },
+        {
+            "id": "gemini-4-argon",
+            "name": "Gemini 4 Argon",
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "low",
+            "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
+        },
+        {
+            "id": "claude-sonnet-5-5",
+            "name": "Claude Sonnet 5.5",
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "low",
+            "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
+        },
+        {
+            "id": "claude-opus-5-5",
+            "name": "Claude Opus 5.5",
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "low",
+            "description": "通过 agy 调用 Claude Opus 5.5 深度推理"
+        },
+        {
+            "id": "gpt-oss-120b",
+            "name": "GPT-OSS 120B",
+            "efforts": ["medium"],
+            "default_effort": "medium",
+            "description": "开源千亿级大模型，支持均衡推理"
+        }
+    ]
+
+    # Provider 2: codex - OpenAI Codex (merge ~/.codex/models_cache.json with visibility == "list")
+    codex_fallback_models = [
+        {
+            "id": "gpt-6.1-sol",
+            "name": "GPT-6.1 Sol",
+            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "default_effort": "low",
+            "description": "OpenAI 最新主力大模型"
+        },
+        {
+            "id": "gpt-6-astra",
+            "name": "GPT-6 Astra",
+            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "default_effort": "low",
+            "description": "旗舰高智力模型，适合复杂剧情翻译"
+        },
+        {
+            "id": "gpt-6.1-terra",
+            "name": "GPT-6.1 Terra",
+            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "default_effort": "low",
+            "description": "高吞吐能效比模型"
+        },
+        {
+            "id": "gpt-6-sol",
+            "name": "GPT-6 Sol",
+            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "default_effort": "low",
+            "description": "均衡型日常翻译模型"
+        },
+        {
+            "id": "gpt-6-luna",
+            "name": "GPT-6 Luna",
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "low",
+            "description": "快速响应低延迟模型"
+        },
+        {
+            "id": "gpt-5.6-sol",
+            "name": "GPT-5.6 Sol",
+            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "default_effort": "low",
+            "description": "前代成熟稳定主力模型"
+        }
+    ]
+
+    codex_models = []
+    codex_cache_file = os.path.expanduser("~/.codex/models_cache.json")
+    if os.path.exists(codex_cache_file):
+        try:
+            with open(codex_cache_file, "r", encoding="utf-8") as f:
+                cdata = json.load(f)
+            cached_models = cdata.get("models", [])
+            seen_ids = set()
+            for m in cached_models:
+                if m.get("visibility") == "list":
+                    m_slug = m.get("slug")
+                    efforts = [
+                        e.get("effort") for e in m.get("supported_reasoning_levels", [])
+                        if isinstance(e, dict) and e.get("effort")
+                    ]
+                    if not efforts:
+                        efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+                    codex_models.append({
+                        "id": m_slug,
+                        "name": m.get("display_name", m_slug),
+                        "efforts": efforts,
+                        "default_effort": "low",
+                        "description": m.get("description", "")
+                    })
+                    seen_ids.add(m_slug)
+            for fb in codex_fallback_models:
+                if fb["id"] not in seen_ids:
+                    codex_models.append(fb)
+                    seen_ids.add(fb["id"])
+        except Exception as e:
+            logger.warning(f"Failed to read codex models cache: {e}")
+            codex_models = codex_fallback_models
+    else:
+        codex_models = codex_fallback_models
+
+    # Provider 3: claude - Claude Code (Anthropic)
+    claude_models = [
+        {
+            "id": "claude-sonnet-5",
+            "name": "Claude Sonnet 5",
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "low",
+            "description": "Anthropic 旗舰 Sonnet 5，语言细腻信达雅"
+        },
+        {
+            "id": "claude-opus-5",
+            "name": "Claude Opus 5",
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "low",
+            "description": "Anthropic 至臻 Opus 5 深度推理"
+        },
+        {
+            "id": "claude-fable-5-1",
+            "name": "Claude Fable 5.1",
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "low",
+            "description": "创作者文学翻译优化模型"
+        },
+        {
+            "id": "claude-haiku-4-5",
+            "name": "Claude Haiku 4.5",
+            "efforts": ["low", "medium", "high"],
+            "default_effort": "low",
+            "description": "轻量高速极速模型"
+        }
+    ]
+
+    providers = [
+        {
+            "id": "agy",
+            "name": "Antigravity (Google AI)",
+            "status": agy_status,
+            "default_model": "gemini-3.8-flash",
+            "models": agy_models
+        },
+        {
+            "id": "codex",
+            "name": "OpenAI Codex",
+            "status": codex_status,
+            "default_model": "gpt-6.1-sol",
+            "models": codex_models
+        },
+        {
+            "id": "claude",
+            "name": "Claude Code (Anthropic)",
+            "status": claude_status,
+            "default_model": "claude-sonnet-5",
+            "models": claude_models
+        }
+    ]
+
+    legacy_models = [
+        {
+            "id": "gemini-3.8-flash-low",
+            "name": "Gemini 3.8 Flash (Low · 极速省流)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "默认推荐 · 极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
+        },
+        {
+            "id": "gemini-3.8-flash-medium",
+            "name": "Gemini 3.8 Flash (Medium · 均衡推荐)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "均衡速度与上下文连贯性"
+        },
+        {
+            "id": "gemini-3.8-flash-high",
+            "name": "Gemini 3.8 Flash (High · 深度推理)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "高质量上下文推理，适合复杂剧情台词"
+        },
+        {
+            "id": "gemini-4-argon-low",
+            "name": "Gemini 4 Argon (Low · 旗舰精翻)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
+        },
+        {
+            "id": "gemini-4-argon-high",
+            "name": "Gemini 4 Argon (High · 旗舰至臻)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "旗舰至臻画质级台词翻译"
+        },
+        {
+            "id": "claude-sonnet-5-5-low",
+            "name": "Claude Sonnet 5.5 (Low)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
+        },
+        {
+            "id": "claude-sonnet-5-5-high",
+            "name": "Claude Sonnet 5.5 (High)",
+            "engine": "agy",
+            "status": agy_status,
+            "description": "通过 agy 调用 Claude Sonnet 5.5 深度推理"
+        },
+        {
+            "id": "gpt-6-astra",
+            "name": "GPT-6 Astra (OpenAI Codex)",
+            "engine": "codex",
+            "status": codex_status,
+            "description": "通过 Codex CLI 调用，走独立 OpenAI 配额池"
+        }
+    ]
+
     return {
         "default": "gemini-3.8-flash-low",
-        "models": [
-            {
-                "id": "gemini-3.8-flash-low",
-                "name": "Gemini 3.8 Flash (Low · 极速省流)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "默认推荐 · 极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
-            },
-            {
-                "id": "gemini-3.8-flash-medium",
-                "name": "Gemini 3.8 Flash (Medium · 均衡推荐)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "均衡速度与上下文连贯性"
-            },
-            {
-                "id": "gemini-3.8-flash-high",
-                "name": "Gemini 3.8 Flash (High · 深度推理)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "高质量上下文推理，适合复杂剧情台词"
-            },
-            {
-                "id": "gemini-4-argon-low",
-                "name": "Gemini 4 Argon (Low · 旗舰精翻)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
-            },
-            {
-                "id": "gemini-4-argon-high",
-                "name": "Gemini 4 Argon (High · 旗舰至臻)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "旗舰至臻画质级台词翻译"
-            },
-            {
-                "id": "claude-sonnet-5-5-low",
-                "name": "Claude Sonnet 5.5 (Low)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
-            },
-            {
-                "id": "claude-sonnet-5-5-high",
-                "name": "Claude Sonnet 5.5 (High)",
-                "engine": "agy",
-                "status": agy_status,
-                "description": "通过 agy 调用 Claude Sonnet 5.5 深度推理"
-            },
-            {
-                "id": "gpt-6-astra",
-                "name": "GPT-6 Astra (OpenAI Codex)",
-                "engine": "codex",
-                "status": codex_status,
-                "description": "通过 Codex CLI 调用，走独立 OpenAI 配额池"
-            }
-        ]
+        "default_provider": "agy",
+        "default_model": "gemini-3.8-flash",
+        "default_effort": "low",
+        "providers": providers,
+        "models": legacy_models
     }
 
 
 
-def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_tracker: ProcTracker = None):
+def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effort: str = None, timeout: int = 120, proc_tracker: ProcTracker = None, model: str = None):
+    target = model or model_base
+    if effort is None:
+        spec = resolve_model_spec(target)
+        m_base = spec.model_base
+        m_effort = spec.effort
+    else:
+        m_base = target
+        m_effort = effort
+
+    # 组合模型名 agy_model = f"{model_base}-{effort}"（若 model_base 已含后缀则不重复拼接）
+    valid_efforts = ("low", "medium", "high", "xhigh", "max")
+    if m_effort not in valid_efforts:
+        m_effort = "high" if m_effort == "ultra" else "low"
+
+    if any(m_base.endswith(f"-{e}") for e in ("low", "medium", "high")):
+        agy_model = m_base
+        for e in ("low", "medium", "high"):
+            if m_base.endswith(f"-{e}"):
+                m_effort = m_effort or e
+                break
+    else:
+        agy_model = f"{m_base}-{m_effort}"
+
     schema = {
         "type": "object",
         "properties": {
@@ -376,7 +727,8 @@ def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_track
     cmd = [
         AGY_PATH,
         "-p", prompt,
-        "--model", model,
+        "--model", agy_model,
+        "--effort", m_effort,
         "--output-format", "json",
         "--json-schema", json.dumps(schema),
         "--dangerously-skip-permissions"
@@ -418,11 +770,26 @@ def call_agy_translation(prompt: str, model: str, timeout: int = 120, proc_track
                 return resp_obj["translations"]
         except Exception:
             pass
+    if "translations" in data and isinstance(data["translations"], list):
+        return data["translations"]
     raise ValueError(f"Unable to extract translations from agy response: {stdout[:500]}")
 
 
-def call_codex_translation(prompt: str, timeout: int = 180, proc_tracker: ProcTracker = None):
+def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort: str = "low", timeout: int = 180, proc_tracker: ProcTracker = None, model: str = None):
     import tempfile
+    m_base = model or model_base
+    m_effort = effort or "low"
+    if ":" in m_base:
+        parts = m_base.split(":")
+        if parts[0] == "codex":
+            m_base = parts[1] if len(parts) > 1 else "gpt-6.1-sol"
+            if len(parts) > 2:
+                m_effort = parts[2]
+        else:
+            m_base = parts[0]
+            if len(parts) > 1:
+                m_effort = parts[1]
+
     schema = {
         "type": "object",
         "properties": {
@@ -449,6 +816,8 @@ def call_codex_translation(prompt: str, timeout: int = 180, proc_tracker: ProcTr
     cmd = [
         CODEX_PATH,
         "exec",
+        "-m", m_base,
+        "-c", f'model_reasoning_effort="{m_effort}"',
         "--skip-git-repo-check",
         "--ephemeral",
         "--output-schema", schema_file,
@@ -494,17 +863,158 @@ def call_codex_translation(prompt: str, timeout: int = 180, proc_tracker: ProcTr
                     pass
 
 
-def execute_translation_engine(prompt: str, model: str, proc_tracker: ProcTracker = None):
-    if model == "gpt-6-astra":
-        return call_codex_translation(prompt, proc_tracker=proc_tracker)
+def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", effort: str = "low", timeout: int = 120, proc_tracker: ProcTracker = None, model: str = None):
+    m_base = model or model_base
+    m_effort = effort or "low"
+    if ":" in m_base:
+        parts = m_base.split(":")
+        if parts[0] == "claude":
+            m_base = parts[1] if len(parts) > 1 else "claude-sonnet-5"
+            if len(parts) > 2:
+                m_effort = parts[2]
+        else:
+            m_base = parts[0]
+            if len(parts) > 1:
+                m_effort = parts[1]
+
+    claude_effort = "max" if m_effort == "ultra" else m_effort
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "translations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["id", "text"]
+                }
+            }
+        },
+        "required": ["translations"]
+    }
+
+    cmd = [
+        CLAUDE_PATH,
+        "-p", prompt,
+        "--model", m_base,
+        "--effort", claude_effort,
+        "--output-format", "json",
+        "--json-schema", json.dumps(schema),
+        "--no-session-persistence",
+        "--dangerously-skip-permissions"
+    ]
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+    if proc_tracker is not None:
+        proc_tracker.register(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise TimeoutError(f"claude translation timed out after {timeout}s")
+    except Exception as e:
+        proc.kill()
+        raise e
+    finally:
+        if proc_tracker is not None:
+            proc_tracker.unregister(proc)
+
+    # Check for OAuth session expiration / authentication error
+    is_oauth_error = False
+    data = None
+    try:
+        if stdout and stdout.strip():
+            data = json.loads(stdout)
+            if isinstance(data, dict):
+                if data.get("is_error") is True:
+                    err_msg = str(data.get("result", "")) + " " + str(data.get("error", ""))
+                    if "authenticate" in err_msg.lower() or "oauth" in err_msg.lower():
+                        is_oauth_error = True
+    except Exception:
+        pass
+
+    if not is_oauth_error and (proc.returncode != 0 or not data):
+        combined_err = (stderr or "") + " " + (stdout or "")
+        if "authenticate" in combined_err.lower() or "oauth" in combined_err.lower():
+            is_oauth_error = True
+
+    if is_oauth_error:
+        # Graceful degradation protection: map to agy Claude model
+        logger.warning(f"Claude CLI OAuth session expired/error. Gracefully degrading to agy Claude model for model={m_base}, effort={m_effort}")
+        if "opus" in m_base.lower():
+            fallback_base = "claude-opus-5-5"
+        else:
+            fallback_base = "claude-sonnet-5-5"
+
+        if m_effort in ("xhigh", "max", "ultra"):
+            fallback_effort = "high"
+        elif m_effort in ("medium", "low"):
+            fallback_effort = m_effort
+        else:
+            fallback_effort = "low"
+
+        return call_agy_translation(
+            prompt,
+            model_base=fallback_base,
+            effort=fallback_effort,
+            timeout=timeout,
+            proc_tracker=proc_tracker
+        )
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"claude exited with code {proc.returncode}: {stderr}\nOutput: {stdout[:500]}")
+
+    if not data:
+        try:
+            data = json.loads(stdout)
+        except Exception as e:
+            raise ValueError(f"Failed to parse claude stdout JSON: {e}\nRaw output: {stdout[:500]}")
+
+    if "structured_output" in data and isinstance(data["structured_output"], dict):
+        if "translations" in data["structured_output"]:
+            return data["structured_output"]["translations"]
+    if "result" in data:
+        if isinstance(data["result"], dict) and "translations" in data["result"]:
+            return data["result"]["translations"]
+        elif isinstance(data["result"], str):
+            try:
+                res_obj = json.loads(data["result"])
+                if isinstance(res_obj, dict) and "translations" in res_obj:
+                    return res_obj["translations"]
+            except Exception:
+                pass
+    if "translations" in data and isinstance(data["translations"], list):
+        return data["translations"]
+
+    raise ValueError(f"Unable to extract translations from claude response: {stdout[:500]}")
+
+
+def execute_translation_engine(prompt: str, model, proc_tracker: ProcTracker = None):
+    spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
+    if spec.provider == "codex":
+        return call_codex_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
+    elif spec.provider == "claude":
+        return call_claude_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
     else:
-        return call_agy_translation(prompt, model=model, proc_tracker=proc_tracker)
+        return call_agy_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
 
 
-def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model: str, proc_tracker: ProcTracker = None, cancel_check=None):
+def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, model, proc_tracker: ProcTracker = None, cancel_check=None):
     if not cues:
         return []
     
+    model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
+    cache_model_key = model_spec.cache_model_key
+
     # Ensure every cue text is cleaned
     for cue in cues:
         cue["text"] = clean_subtitle_text(cue.get("text", ""))
@@ -521,9 +1031,15 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
             thash = compute_sha256(cue.get("text", ""))
             cur.execute(
                 "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
-                (thash, source_lang, target_lang, model)
+                (thash, source_lang, target_lang, cache_model_key)
             )
             row = cur.fetchone()
+            if (not row or row["translated_text"] is None) and cache_model_key.startswith("codex:gpt-6-astra:"):
+                cur.execute(
+                    "SELECT translated_text FROM cue_item_cache WHERE text_hash=? AND source_lang=? AND target_lang=? AND model=?",
+                    (thash, source_lang, target_lang, "gpt-6-astra")
+                )
+                row = cur.fetchone()
             if row and row["translated_text"] is not None:
                 cached_map[cue["id"]] = clean_subtitle_text(row["translated_text"])
     finally:
@@ -550,8 +1066,8 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
 {json.dumps(input_cues_payload, ensure_ascii=False)}
 """
 
-    logger.info(f"Invoking {model} for {len(uncached_cues)} cues...")
-    raw_translations = execute_translation_engine(prompt, model, proc_tracker=proc_tracker)
+    logger.info(f"Invoking {model_spec.provider}/{model_spec.model_base} ({model_spec.effort}) for {len(uncached_cues)} cues...")
+    raw_translations = execute_translation_engine(prompt, model_spec, proc_tracker=proc_tracker)
 
     result_map = dict(cached_map)
     for item in raw_translations:
@@ -595,7 +1111,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
 {json.dumps(heal_payload, ensure_ascii=False, indent=2)}
 """
             try:
-                healed = execute_translation_engine(heal_prompt, model, proc_tracker=proc_tracker)
+                healed = execute_translation_engine(heal_prompt, model_spec, proc_tracker=proc_tracker)
                 for item in healed:
                     if isinstance(item, dict) and "id" in item and "text" in item:
                         result_map[item["id"]] = clean_subtitle_text(str(item["text"]))
@@ -611,7 +1127,7 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
         # ONLY genuinely translated non-empty text that differs from source may be saved to item cache
         if cid in result_map and result_map[cid].strip() and result_map[cid].strip() != ctext.strip():
             trans_text = clean_subtitle_text(result_map[cid])
-            items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, model, trans_text))
+            items_to_cache.append((compute_sha256(ctext), source_lang, target_lang, cache_model_key, trans_text))
         else:
             # Fallback to original text for assembling response ONLY, NEVER pollute cue_item_cache
             trans_text = clean_subtitle_text(result_map.get(cid) or ctext)
@@ -643,7 +1159,8 @@ class Job:
         self.source_fingerprint = source_fingerprint
         self.source_lang = source_lang
         self.target_lang = target_lang
-        self.model = model
+        self.model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
+        self.model = self.model_spec.cache_model_key
         self.batch_size = max(50, min(250, batch_size))
         self.concurrency = max(1, min(3, concurrency))
         self.cues = cues
@@ -766,11 +1283,12 @@ class JobManager:
                 self.jobs.pop(jid, None)
 
     def find_active_job(self, source_fingerprint: str, target_lang: str, model: str):
+        norm_model = resolve_model_spec(model).cache_model_key
         with self.lock:
             for j in self.jobs.values():
                 if (j.source_fingerprint == source_fingerprint and 
                     j.target_lang == target_lang and 
-                    j.model == model and 
+                    j.model == norm_model and 
                     j.status in ("queued", "running")):
                     return j
         return None
@@ -811,14 +1329,15 @@ class JobManager:
         return None
 
     def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues):
+        model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         # 1. Deduplication check
-        existing = self.find_active_job(source_fingerprint, target_lang, model)
+        existing = self.find_active_job(source_fingerprint, target_lang, model_spec.cache_model_key)
         if existing:
             logger.info(f"Reusing existing active job {existing.id} for fingerprint {source_fingerprint[:12]}...")
             return existing
 
         job_id = f"job_{secrets.token_hex(8)}"
-        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues)
+        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model_spec, batch_size, concurrency, cues)
 
         # 2. Check batch cache
         conn = get_db_connection()
@@ -831,6 +1350,12 @@ class JobManager:
                     WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
                 """, (job.source_fingerprint, job.target_lang, job.model, b["index"], b["sha256"]))
                 row = cur.fetchone()
+                if (not row or not row["translations_json"]) and job.model.startswith("codex:gpt-6-astra:"):
+                    cur.execute("""
+                        SELECT translations_json FROM batch_cache
+                        WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                    """, (job.source_fingerprint, job.target_lang, "gpt-6-astra", b["index"], b["sha256"]))
+                    row = cur.fetchone()
                 if row and row["translations_json"]:
                     b["translations"] = json.loads(row["translations_json"])
                     b["completed"] = True
@@ -890,7 +1415,7 @@ class JobManager:
                     b["cues"],
                     source_lang=job.source_lang,
                     target_lang=job.target_lang,
-                    model=job.model,
+                    model=job.model_spec,
                     proc_tracker=proc_tracker,
                     cancel_check=lambda: job.cancel_requested.is_set()
                 )
@@ -1103,6 +1628,9 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                     "sourceLanguage": job.source_lang,
                     "targetLanguage": job.target_lang,
                     "model": job.model,
+                    "provider": getattr(job.model_spec, "provider", "agy"),
+                    "modelBase": getattr(job.model_spec, "model_base", job.model),
+                    "effort": getattr(job.model_spec, "effort", "low"),
                     "progress": job.to_progress_dict(),
                     "translations": job.all_translations or []
                 }
@@ -1117,6 +1645,9 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                     "sourceLanguage": job.source_lang,
                     "targetLanguage": job.target_lang,
                     "model": job.model,
+                    "provider": getattr(job.model_spec, "provider", "agy"),
+                    "modelBase": getattr(job.model_spec, "model_base", job.model),
+                    "effort": getattr(job.model_spec, "effort", "low"),
                     "progress": job.to_progress_dict()
                 }
                 if job.error:
@@ -1164,7 +1695,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
-            model = str(req_body.get("model", "gemini-3.8-flash-low"))
+            model_spec = resolve_model_spec(req_body)
             batch_size = int(req_body.get("batchSize", 180))
             concurrency = int(req_body.get("concurrency", 2))
             
@@ -1177,7 +1708,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 source_fingerprint=source_fingerprint,
                 source_lang=source_lang,
                 target_lang=target_lang,
-                model=model,
+                model=model_spec,
                 batch_size=batch_size,
                 concurrency=concurrency,
                 cues=cues
@@ -1192,6 +1723,9 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 "sourceLanguage": job.source_lang,
                 "targetLanguage": job.target_lang,
                 "model": job.model,
+                "provider": job.model_spec.provider,
+                "modelBase": job.model_spec.model_base,
+                "effort": job.model_spec.effort,
                 "progress": job.to_progress_dict()
             }
             if job.status == "completed":
@@ -1231,7 +1765,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
-            model = str(req_body.get("model", "gemini-3.8-flash-low"))
+            model_spec = resolve_model_spec(req_body)
+            model = model_spec.cache_model_key
             batch_info = req_body.get("batch", {"index": 1, "total": 1})
             
             source_fingerprint = req_body.get("sourceFingerprint")
@@ -1251,6 +1786,12 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                     WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
                 """, (source_fingerprint, target_lang, model, batch_index, batch_sha))
                 row = cur.fetchone()
+                if (not row or not row["translations_json"]) and model.startswith("codex:gpt-6-astra:"):
+                    cur.execute("""
+                        SELECT translations_json FROM batch_cache
+                        WHERE source_fingerprint=? AND target_lang=? AND model=? AND batch_index=? AND batch_cues_sha256=?
+                    """, (source_fingerprint, target_lang, "gpt-6-astra", batch_index, batch_sha))
+                    row = cur.fetchone()
                 if row and row["translations_json"]:
                     cached_trans = json.loads(row["translations_json"])
             finally:
@@ -1264,7 +1805,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                         cues,
                         source_lang=source_lang,
                         target_lang=target_lang,
-                        model=model
+                        model=model_spec
                     )
                     # Save batch cache
                     conn = get_db_connection()
@@ -1293,6 +1834,11 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 "sourceFingerprint": source_fingerprint,
                 "sourceLanguage": source_lang,
                 "targetLanguage": target_lang,
+                "model": model_spec.cache_model_key,
+                "provider": model_spec.provider,
+                "modelBase": model_spec.model_base,
+                "effort": model_spec.effort,
+                "cached": bool(cached_trans),
                 "batch": batch_info,
                 "translations": translations
             }

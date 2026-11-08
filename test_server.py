@@ -22,7 +22,7 @@ import subprocess
 import urllib.request
 import urllib.error
 import urllib.parse
-from server import clean_subtitle_text
+from server import clean_subtitle_text, resolve_model_spec, ModelSpec
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_PATH = os.path.join(BASE_DIR, "data", "api_token.txt")
@@ -150,7 +150,147 @@ def test_models_registry():
     
     flash_low = next(m for m in body["models"] if m["id"] == "gemini-3.8-flash-low")
     assert flash_low["status"] == "ok", "Expected gemini-3.8-flash-low engine status ok"
-    print("  [PASS] Models registry verified")
+
+    # Test providers 3-tier hierarchy (agy, codex, claude)
+    assert "providers" in body and isinstance(body["providers"], list), "Missing providers hierarchy"
+    provider_map = {p["id"]: p for p in body["providers"]}
+    assert "agy" in provider_map, "Missing agy provider"
+    assert "codex" in provider_map, "Missing codex provider"
+    assert "claude" in provider_map, "Missing claude provider"
+
+    # Verify AGY models and efforts
+    agy_models = {m["id"]: m for m in provider_map["agy"]["models"]}
+    assert "gemini-3.8-flash" in agy_models
+    assert "gemini-4-argon" in agy_models
+    assert "claude-sonnet-5-5" in agy_models
+    assert "claude-opus-5-5" in agy_models
+    assert "gpt-oss-120b" in agy_models
+    assert set(agy_models["gemini-3.8-flash"]["efforts"]) == {"low", "medium", "high"}
+    assert agy_models["gemini-3.8-flash"]["default_effort"] == "low"
+    assert agy_models["gpt-oss-120b"]["efforts"] == ["medium"]
+    assert agy_models["gpt-oss-120b"]["default_effort"] == "medium"
+
+    # Verify Codex models and efforts
+    codex_models = {m["id"]: m for m in provider_map["codex"]["models"]}
+    assert "gpt-6.1-sol" in codex_models
+    assert "gpt-6-astra" in codex_models
+    assert "gpt-6.1-terra" in codex_models
+    assert "gpt-6-sol" in codex_models
+    assert "gpt-6-luna" in codex_models
+    assert "gpt-5.6-sol" in codex_models
+    assert "low" in codex_models["gpt-6-astra"]["efforts"]
+    assert codex_models["gpt-6-astra"]["default_effort"] == "low"
+
+    # Verify Claude models and efforts
+    claude_models = {m["id"]: m for m in provider_map["claude"]["models"]}
+    assert "claude-sonnet-5" in claude_models
+    assert "claude-opus-5" in claude_models
+    assert "claude-fable-5-1" in claude_models
+    assert "claude-haiku-4-5" in claude_models
+    assert set(claude_models["claude-sonnet-5"]["efforts"]) == {"low", "medium", "high", "xhigh", "max"}
+    assert claude_models["claude-sonnet-5"]["default_effort"] == "low"
+    assert set(claude_models["claude-haiku-4-5"]["efforts"]) == {"low", "medium", "high"}
+
+    print("  [PASS] Models registry & 3-tier providers directory verified (agy, codex, claude)")
+
+
+def test_resolve_model_spec_and_cache_compatibility():
+    print("\n--- Test: resolve_model_spec & Cache Key Compatibility ---")
+    
+    # 1. 3-tier dictionary input
+    s1 = resolve_model_spec({"provider": "agy", "model": "gemini-3.8-flash", "effort": "low"})
+    assert s1.provider == "agy"
+    assert s1.model_base == "gemini-3.8-flash"
+    assert s1.effort == "low"
+    assert s1.cache_model_key == "gemini-3.8-flash-low"
+    assert s1["cache_model_key"] == "gemini-3.8-flash-low"
+
+    s2 = resolve_model_spec({"provider": "agy", "modelBase": "gemini-4-argon", "effort": "high"})
+    assert s2.provider == "agy"
+    assert s2.model_base == "gemini-4-argon"
+    assert s2.effort == "high"
+    assert s2.cache_model_key == "gemini-4-argon-high"
+
+    s3 = resolve_model_spec({"provider": "codex", "model": "gpt-6.1-sol", "effort": "medium"})
+    assert s3.provider == "codex"
+    assert s3.model_base == "gpt-6.1-sol"
+    assert s3.effort == "medium"
+    assert s3.cache_model_key == "codex:gpt-6.1-sol:medium"
+
+    s4 = resolve_model_spec({"provider": "claude", "model": "claude-sonnet-5", "effort": "max"})
+    assert s4.provider == "claude"
+    assert s4.model_base == "claude-sonnet-5"
+    assert s4.effort == "max"
+    assert s4.cache_model_key == "claude:claude-sonnet-5:max"
+
+    # 2. Legacy string inputs
+    l1 = resolve_model_spec("gemini-3.8-flash-low")
+    assert l1.provider == "agy"
+    assert l1.model_base == "gemini-3.8-flash"
+    assert l1.effort == "low"
+    assert l1.cache_model_key == "gemini-3.8-flash-low"
+
+    l2 = resolve_model_spec("gpt-6-astra")
+    assert l2.provider == "codex"
+    assert l2.model_base == "gpt-6-astra"
+    assert l2.effort == "low"
+    assert l2.cache_model_key == "codex:gpt-6-astra:low"
+
+    l3 = resolve_model_spec("codex:gpt-6-astra:low")
+    assert l3.provider == "codex"
+    assert l3.model_base == "gpt-6-astra"
+    assert l3.effort == "low"
+    assert l3.cache_model_key == "codex:gpt-6-astra:low"
+
+    l4 = resolve_model_spec("claude-sonnet-5-5-low")
+    assert l4.provider == "agy"
+    assert l4.model_base == "claude-sonnet-5-5"
+    assert l4.effort == "low"
+    assert l4.cache_model_key == "claude-sonnet-5-5-low"
+
+    l5 = resolve_model_spec("gpt-oss-120b")
+    assert l5.provider == "agy"
+    assert l5.model_base == "gpt-oss-120b"
+    assert l5.effort == "medium"
+    assert l5.cache_model_key == "gpt-oss-120b-medium"
+
+    # 3. Cache hit verification against existing SQLite cache
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM cue_item_cache WHERE model = ?", (s1.cache_model_key,))
+    count = cur.fetchone()[0]
+    conn.close()
+    assert count > 0, f"Expected cache hits for {s1.cache_model_key}, found {count}"
+    print(f"  [PASS] resolve_model_spec verified: cache key '{s1.cache_model_key}' matches {count} SQLite cache items")
+
+
+def test_3tier_job_creation_and_fields():
+    print("\n--- Test: 3-Tier Job Creation & Field Normalization ---")
+    payload = {
+        "schema": "cue-job-request-v1",
+        "videoId": "test-3tier-v1",
+        "sourceFingerprint": f"test_3tier_{int(time.time()*1000)}",
+        "sourceLanguage": "ja",
+        "targetLanguage": "zh-Hans",
+        "provider": "agy",
+        "model": "gemini-3.8-flash",
+        "effort": "low",
+        "batchSize": 180,
+        "concurrency": 1,
+        "cues": [{"id": "c1", "text": "（プロペラの音）"}]
+    }
+    status, _, body = make_request(
+        "/cue-api/v1/jobs",
+        method="POST",
+        data=payload,
+        headers={"X-Cue-Token": API_TOKEN}
+    )
+    assert status in (200, 201), f"Expected 200/201, got {status}: {body}"
+    assert body.get("provider") == "agy"
+    assert body.get("modelBase") == "gemini-3.8-flash"
+    assert body.get("effort") == "low"
+    assert body.get("model") == "gemini-3.8-flash-low"
+    print("  [PASS] 3-tier job created and verified with correct provider/model/effort normalization")
 
 
 def test_full_job_async_flow_and_cache():
@@ -502,7 +642,17 @@ def test_userscript_v02_alignment_and_node_check():
     assert "btn-refresh-tracks" in code, "Missing btn-refresh-tracks button"
     assert "btn-capture-track" in code, "Missing btn-capture-track button"
     assert "btn-dl-source" in code, "Missing btn-dl-source button"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button, native tracks capture & ai-entry-select)")
+    assert 'id="ai-provider"' in code, "Missing #ai-provider select"
+    assert 'id="ai-model"' in code, "Missing #ai-model select"
+    assert 'id="ai-effort"' in code, "Missing #ai-effort select"
+    assert 'id="ai-target-lang"' in code, "Missing #ai-target-lang select"
+    assert "renderProviderOptions" in code, "Missing renderProviderOptions function"
+    assert "renderModelOptions" in code, "Missing renderModelOptions function"
+    assert "renderEffortOptions" in code, "Missing renderEffortOptions function"
+    assert "getSelectedProvider" in code, "Missing getSelectedProvider function"
+    assert "getSelectedEffort" in code, "Missing getSelectedEffort function"
+    assert "migrateLegacyModelSettings" in code, "Missing migrateLegacyModelSettings function"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button, native tracks capture & ai-entry-select, 3-tier provider/model/effort controls)")
 
 
 def test_sdh_filtering():
@@ -556,6 +706,8 @@ def main():
         test_health_endpoints()
         test_token_auth()
         test_models_registry()
+        test_resolve_model_spec_and_cache_compatibility()
+        test_3tier_job_creation_and_fields()
         test_full_job_async_flow_and_cache()
         test_real_process_termination_on_cancel()
         test_translate_batch_synchronous()
@@ -565,7 +717,7 @@ def main():
         test_userscript_v02_alignment_and_node_check()
         test_sdh_filtering()
         print("\n==========================================")
-        print("🎉 ALL 13 TESTS PASSED SUCCESSFULLY! (13/13)")
+        print("🎉 ALL 15 TESTS PASSED SUCCESSFULLY! (15/15)")
         print("==========================================")
         return 0
     except Exception as e:

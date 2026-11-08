@@ -116,12 +116,58 @@
   function setApiToken(val) {
     localStorage.setItem('cue_api_token', val.trim());
   }
+  function getSelectedProvider() {
+    return localStorage.getItem('cue_selected_provider') || 'agy';
+  }
+  function setSelectedProvider(val) {
+    localStorage.setItem('cue_selected_provider', val);
+  }
   function getSelectedModel() {
-    return localStorage.getItem('cue_selected_model') || 'gemini-3.8-flash-low';
+    return localStorage.getItem('cue_selected_model') || 'gemini-3.8-flash';
   }
   function setSelectedModel(val) {
     localStorage.setItem('cue_selected_model', val);
   }
+  function getSelectedEffort() {
+    return localStorage.getItem('cue_selected_effort') || 'low';
+  }
+  function setSelectedEffort(val) {
+    localStorage.setItem('cue_selected_effort', val);
+  }
+
+  function migrateLegacyModelSettings() {
+    const rawModel = localStorage.getItem('cue_selected_model');
+    const rawProvider = localStorage.getItem('cue_selected_provider');
+    if (!rawProvider && rawModel) {
+      if (rawModel.startsWith('codex:') || rawModel.startsWith('gpt-6') || rawModel.startsWith('gpt-5.6')) {
+        setSelectedProvider('codex');
+        setSelectedModel(rawModel.replace(/^codex:/, ''));
+        if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort('low');
+      } else if (rawModel.startsWith('claude:')) {
+        setSelectedProvider('claude');
+        setSelectedModel(rawModel.replace(/^claude:/, ''));
+        if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort('low');
+      } else {
+        const m = rawModel.match(/^(.*)-(low|medium|high)$/);
+        if (m) {
+          setSelectedProvider('agy');
+          setSelectedModel(m[1]);
+          setSelectedEffort(m[2]);
+        } else {
+          setSelectedProvider('agy');
+          setSelectedModel(rawModel);
+          if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort('low');
+        }
+      }
+    } else if (rawModel) {
+      const m = rawModel.match(/^(.*)-(low|medium|high)$/);
+      if (m && ['gemini-3.8-flash', 'gemini-4-argon', 'claude-sonnet-5-5', 'claude-opus-5-5'].includes(m[1])) {
+        setSelectedModel(m[1]);
+        if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort(m[2]);
+      }
+    }
+  }
+
   function getTargetLanguage() {
     return localStorage.getItem('cue_target_lang') || 'zh-Hans';
   }
@@ -160,6 +206,56 @@
     localStorage.setItem('cue_filter_sdh', val ? 'true' : 'false');
   }
 
+  const DEFAULT_PROVIDERS = [
+    {
+      id: 'agy',
+      name: 'Antigravity (Google AI)',
+      default_model: 'gemini-3.8-flash',
+      models: [
+        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+        { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+        { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+        { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+        { id: 'gpt-oss-120b', name: 'GPT-OSS 120B', efforts: ['medium'], default_effort: 'medium' }
+      ]
+    },
+    {
+      id: 'codex',
+      name: 'OpenAI Codex',
+      default_model: 'gpt-6.1-sol',
+      models: [
+        { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default_effort: 'low' },
+        { id: 'gpt-6-astra', name: 'GPT-6 Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default_effort: 'low' },
+        { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default_effort: 'low' },
+        { id: 'gpt-6-sol', name: 'GPT-6 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default_effort: 'low' },
+        { id: 'gpt-6-luna', name: 'GPT-6 Luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'low' },
+        { id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], default_effort: 'low' }
+      ]
+    },
+    {
+      id: 'claude',
+      name: 'Claude Code (Anthropic)',
+      default_model: 'claude-sonnet-5',
+      models: [
+        { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'low' },
+        { id: 'claude-opus-5', name: 'Claude Opus 5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'low' },
+        { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'low' },
+        { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' }
+      ]
+    }
+  ];
+
+  const EFFORT_LABELS = {
+    'low': 'low (极速)',
+    'medium': 'medium (均衡)',
+    'high': 'high (深度)',
+    'xhigh': 'xhigh (超深)',
+    'max': 'max (极限)',
+    'ultra': 'ultra (终极)'
+  };
+
+  let availableProviders = DEFAULT_PROVIDERS;
+
   let availableModels = [
     { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low · 极速省流)' },
     { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash (Medium · 均衡推荐)' },
@@ -180,10 +276,13 @@
       const resp = await fetch(`${endpoint}/models`, { headers, mode: 'cors' });
       if (resp.ok) {
         const data = await resp.json();
+        if (data && Array.isArray(data.providers)) {
+          availableProviders = data.providers;
+        }
         if (data && Array.isArray(data.models)) {
           availableModels = data.models;
-          renderModelOptions();
         }
+        renderProviderOptions();
       }
     } catch (e) {
       console.warn('[Cue] Could not fetch remote models:', e);
@@ -1095,7 +1194,9 @@
 
     const endpoint = getApiEndpoint();
     const token = getApiToken();
+    const provider = getSelectedProvider();
     const model = getSelectedModel();
+    const effort = getSelectedEffort();
     const targetLang = getTargetLanguage();
     const fingerprint = await sha256Text(entry.text);
 
@@ -1108,8 +1209,8 @@
       if (trk?.lang) srcLang = trk.lang.toLowerCase();
     }
 
-    filename = `AI · ${srcLang} -> ${targetLang} · ${model}`;
-    statusMessage = `正在提交整集翻译（共 ${rawCues.length} 条）...`;
+    filename = `AI · ${targetLang} · ${provider}/${model}(${effort})`;
+    statusMessage = `正在提交整集翻译（${provider}/${model}(${effort})，共 ${rawCues.length} 条）...`;
     refreshUI();
 
     const payload = {
@@ -1118,7 +1219,9 @@
       sourceFingerprint: fingerprint,
       sourceLanguage: srcLang,
       targetLanguage: targetLang,
+      provider,
       model,
+      effort,
       batchSize: 180,
       concurrency: 2,
       cues: rawCues.map(({ id, startSec, endSec, text }) => ({
@@ -1769,8 +1872,16 @@
 
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <div>
+            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">服务商</label>
+            <select id="ai-provider"></select>
+          </div>
+          <div>
             <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">模型</label>
             <select id="ai-model"></select>
+          </div>
+          <div>
+            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">推理强度 (Effort)</label>
+            <select id="ai-effort"></select>
           </div>
           <div>
             <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">目标语言</label>
@@ -1926,12 +2037,49 @@
   const $ = (id) => shadow.getElementById(id);
   const caption = $('caption');
 
+  function renderProviderOptions() {
+    const sel = $('ai-provider');
+    if (!sel) return;
+    const cur = getSelectedProvider();
+    sel.innerHTML = availableProviders.map((p) =>
+      `<option value="${h(p.id)}" ${p.id === cur ? 'selected' : ''}>${h(p.name || p.id)}</option>`
+    ).join('');
+    renderModelOptions();
+  }
+
   function renderModelOptions() {
     const sel = $('ai-model');
     if (!sel) return;
-    const cur = getSelectedModel();
-    sel.innerHTML = availableModels.map((m) =>
-      `<option value="${h(m.id)}" ${m.id === cur ? 'selected' : ''}>${h(m.name || m.id)}</option>`
+    const pId = getSelectedProvider();
+    const pObj = availableProviders.find((p) => p.id === pId) || availableProviders[0];
+    const models = pObj ? (pObj.models || []) : [];
+    let curModel = getSelectedModel();
+    if (!models.some((m) => m.id === curModel)) {
+      curModel = pObj?.default_model || (models[0]?.id || 'gemini-3.8-flash');
+      setSelectedModel(curModel);
+    }
+    sel.innerHTML = models.map((m) =>
+      `<option value="${h(m.id)}" ${m.id === curModel ? 'selected' : ''}>${h(m.name || m.id)}</option>`
+    ).join('');
+    renderEffortOptions();
+  }
+
+  function renderEffortOptions() {
+    const sel = $('ai-effort');
+    if (!sel) return;
+    const pId = getSelectedProvider();
+    const pObj = availableProviders.find((p) => p.id === pId) || availableProviders[0];
+    const models = pObj ? (pObj.models || []) : [];
+    const curModel = getSelectedModel();
+    const mObj = models.find((m) => m.id === curModel) || models[0];
+    const efforts = mObj ? (mObj.efforts || ['low', 'medium', 'high']) : ['low', 'medium', 'high'];
+    let curEffort = getSelectedEffort();
+    if (!efforts.includes(curEffort)) {
+      curEffort = mObj?.default_effort || efforts[0] || 'low';
+      setSelectedEffort(curEffort);
+    }
+    sel.innerHTML = efforts.map((eff) =>
+      `<option value="${h(eff)}" ${eff === curEffort ? 'selected' : ''}>${h(EFFORT_LABELS[eff] || eff)}</option>`
     ).join('');
   }
 
@@ -2211,8 +2359,32 @@
     void startAiTranslation();
   };
 
-  $('ai-model').onchange = (e) => setSelectedModel(e.target.value);
-  $('ai-target-lang').onchange = (e) => setTargetLanguage(e.target.value);
+  if ($('ai-provider')) {
+    $('ai-provider').onchange = (e) => {
+      setSelectedProvider(e.target.value);
+      renderModelOptions();
+      recordActivity();
+    };
+  }
+  if ($('ai-model')) {
+    $('ai-model').onchange = (e) => {
+      setSelectedModel(e.target.value);
+      renderEffortOptions();
+      recordActivity();
+    };
+  }
+  if ($('ai-effort')) {
+    $('ai-effort').onchange = (e) => {
+      setSelectedEffort(e.target.value);
+      recordActivity();
+    };
+  }
+  if ($('ai-target-lang')) {
+    $('ai-target-lang').onchange = (e) => {
+      setTargetLanguage(e.target.value);
+      recordActivity();
+    };
+  }
 
   if ($('ai-api-endpoint')) {
     $('ai-api-endpoint').onchange = (e) => {
@@ -2326,7 +2498,8 @@
 
   // ===== Startup & Loops =====
   loadNativeStyle();
-  renderModelOptions();
+  migrateLegacyModelSettings();
+  renderProviderOptions();
 
   setInterval(update, 100);
   setInterval(updateControls, 150);
