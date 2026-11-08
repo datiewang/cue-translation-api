@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.7
+// @version      0.3.8
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.7';
+  const VERSION = '0.3.8';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -56,7 +56,7 @@
 
   // ===== Shared Subtitle State =====
   let activeMode = 'ai'; // 'local' | 'ai'
-  let activeTab = 'ai'; // 'ai' | 'local' | 'style'
+  let activeTab = getActiveTab(); // 'ai' | 'local' | 'style'
   let activeVideoId = '';
   let activeKey = '';
   let playbackEpoch = 0;
@@ -67,7 +67,7 @@
   let source = '';
   let filename = '';
   let offset = 0;
-  let fontScale = 1;
+  let fontScale = getFontScale();
   let nativeStyle = null;
   let statusMessage = '';
   let lastText = null;
@@ -246,6 +246,77 @@
   function setSubStyle(val) {
     const s = (val === 'gold' || val === 'pill') ? val : 'silver';
     localStorage.setItem('cue_sub_style', s);
+  }
+  function getFontScale() {
+    const v = parseFloat(localStorage.getItem('cue_font_scale'));
+    return (Number.isFinite(v) && v >= 0.5 && v <= 2.0) ? Math.round(v * 100) / 100 : 1.0;
+  }
+  function setFontScale(val) {
+    const clamped = Math.max(0.5, Math.min(2.0, Math.round(val * 100) / 100));
+    localStorage.setItem('cue_font_scale', String(clamped));
+    fontScale = clamped;
+  }
+  function getActiveTab() {
+    const tab = localStorage.getItem('cue_active_tab');
+    if (tab === 'ai' || tab === 'local' || tab === 'style') return tab;
+    return 'ai';
+  }
+  function setActiveTab(tab) {
+    const t = (tab === 'ai' || tab === 'local' || tab === 'style') ? tab : 'ai';
+    localStorage.setItem('cue_active_tab', t);
+    activeTab = t;
+  }
+  function getPanelPosition() {
+    try {
+      const raw = localStorage.getItem('cue_panel_position');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.left === 'number' && typeof parsed.top === 'number') {
+        return parsed;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function setPanelPosition(pos) {
+    if (pos && typeof pos.left === 'number' && typeof pos.top === 'number') {
+      localStorage.setItem('cue_panel_position', JSON.stringify({
+        left: Math.round(pos.left),
+        top: Math.round(pos.top)
+      }));
+    }
+  }
+  function restorePanelPosition() {
+    const pos = getPanelPosition();
+    const p = (typeof $ === 'function') ? $('panel') : (shadow ? shadow.getElementById('panel') : null);
+    if (!pos || !p) return;
+    const panelWidth = p.offsetWidth || 340;
+    const panelHeight = p.offsetHeight || 420;
+    const winWidth = (typeof window !== 'undefined' && typeof window.innerWidth === 'number') ? window.innerWidth : 1920;
+    const winHeight = (typeof window !== 'undefined' && typeof window.innerHeight === 'number') ? window.innerHeight : 1080;
+    const safeLeft = Math.max(8, Math.min(winWidth - panelWidth - 8, Math.round(pos.left)));
+    const safeTop = Math.max(8, Math.min(winHeight - panelHeight - 8, Math.round(pos.top)));
+    p.style.right = 'auto';
+    p.style.left = `${safeLeft}px`;
+    p.style.top = `${safeTop}px`;
+  }
+  function initDetailsPersistence() {
+    const detailsMap = [
+      { id: 'ai-model-details', altId: 'details-model', key: 'cue_details_model_open' },
+      { id: 'ai-source-details', altId: 'details-source', key: 'cue_details_source_open' },
+      { id: 'ai-config-details', altId: 'details-endpoint', key: 'cue_details_endpoint_open' }
+    ];
+
+    detailsMap.forEach(({ id, altId, key }) => {
+      const el = (typeof $ === 'function') ? ($(id) || $(altId)) : (shadow ? (shadow.getElementById(id) || shadow.getElementById(altId)) : null);
+      if (!el) return;
+      const saved = localStorage.getItem(key);
+      if (saved !== null) {
+        el.open = (saved === 'true');
+      }
+      el.addEventListener('toggle', () => {
+        localStorage.setItem(key, el.open ? 'true' : 'false');
+      });
+    });
   }
 
   const DEFAULT_PROVIDERS = [
@@ -643,7 +714,7 @@
     if (!activeVideoId || !/^\d+$/.test(String(activeVideoId)) || !isCurrentVideoConfirmed()) return;
     try {
       const key = PREFIX + activeVideoId;
-      if (!source && !cues.length) {
+      if (!source && !cues.length && offset === 0) {
         localStorage.removeItem(key);
         return;
       }
@@ -675,7 +746,7 @@
     source = '';
     filename = '';
     offset = 0;
-    fontScale = 1;
+    fontScale = getFontScale();
     statusMessage = '';
     if (!targetVid || !/^\d+$/.test(String(targetVid))) return;
 
@@ -686,7 +757,12 @@
         source = saved.source || '';
         filename = saved.filename || '';
         offset = Number(saved.offset) || 0;
-        fontScale = Number(saved.fontScale) || 1;
+        if (saved.fontScale !== undefined && saved.fontScale !== null) {
+          const sScale = Number(saved.fontScale);
+          if (Number.isFinite(sScale) && sScale >= 0.5 && sScale <= 2.0) {
+            fontScale = Math.round(sScale * 100) / 100;
+          }
+        }
         if (Array.isArray(saved.cues) && saved.cues.length > 0) {
           cues = saved.cues;
         } else if (source && activeMode === 'local') {
@@ -971,7 +1047,16 @@
     } catch (e) {
       console.warn('[Cue]', e);
     }
-    statusMessage = '已恢复默认样式';
+    setFontScale(1.0);
+    setFontFamilyChoice('default');
+    setCustomFontName('');
+    setFontWeightChoice('600');
+    setBottomOffsetPercent(0);
+    setSubStyle('silver');
+    setFilterSdh(true);
+    setBilingualMode(true);
+    statusMessage = '已恢复所有字幕样式为默认配置 (字号 100% · 经典银灰 · 默认字体)';
+    save();
     refreshUI();
     applyCaptionStyle();
   }
@@ -1126,7 +1211,8 @@
   }
 
   function adjustFont(delta) {
-    fontScale = Math.max(0.5, Math.min(2, Math.round((fontScale + delta) * 100) / 100));
+    const next = Math.max(0.5, Math.min(2.0, Math.round((fontScale + delta) * 100) / 100));
+    setFontScale(next);
     save();
     refreshUI();
     applyCaptionStyle();
@@ -3697,7 +3783,19 @@
 
   document.body.appendChild(host);
 
-  const $ = (id) => shadow.getElementById(id);
+  // Element lookup helper supporting #details-model, #details-source, #details-endpoint aliases
+  const $ = (id) => {
+    let el = shadow.getElementById(id);
+    if (!el) {
+      if (id === 'details-model') el = shadow.getElementById('ai-model-details');
+      else if (id === 'details-source') el = shadow.getElementById('ai-source-details');
+      else if (id === 'details-endpoint') el = shadow.getElementById('ai-config-details');
+      else if (id === 'ai-model-details') el = shadow.getElementById('details-model');
+      else if (id === 'ai-source-details') el = shadow.getElementById('details-source');
+      else if (id === 'ai-config-details') el = shadow.getElementById('details-endpoint');
+    }
+    return el;
+  };
   const caption = $('caption');
 
   function renderProviderOptions() {
@@ -4114,7 +4212,18 @@
     panel.style.top = `${newTop}px`;
   });
 
-  document.addEventListener('mouseup', () => { isDragging = false; });
+  document.addEventListener('mouseup', () => {
+    if (isDragging) {
+      isDragging = false;
+      const left = parseFloat(panel.style.left);
+      const top = parseFloat(panel.style.top);
+      if (Number.isFinite(left) && Number.isFinite(top)) {
+        setPanelPosition({ left, top });
+      }
+    }
+  });
+
+  restorePanelPosition();
 
   // ===== Panel Toggle & Close =====
   function closePanel() {
@@ -4129,6 +4238,7 @@
     panel.hidden = !opened;
     $('toggle').classList.toggle('active', opened);
     if (opened) {
+      restorePanelPosition();
       void fetchRemoteModels();
       void fetchEpisodeLibrary(getKey());
     }
@@ -4145,7 +4255,7 @@
   // ===== Mode Switcher Events (Mutually Exclusive) =====
   $('btn-mode-ai').onclick = () => {
     activeMode = 'ai';
-    activeTab = 'ai';
+    setActiveTab('ai');
     refreshUI();
     save();
     recordActivity();
@@ -4156,7 +4266,7 @@
 
   $('btn-mode-local').onclick = () => {
     activeMode = 'local';
-    activeTab = 'local';
+    setActiveTab('local');
     invalidateAutoEvaluation();
     if (isAutoCreatedJob && activeJobId) {
       cancelAiJob(true);
@@ -4168,7 +4278,7 @@
 
   if ($('btn-tab-style')) {
     $('btn-tab-style').onclick = () => {
-      activeTab = 'style';
+      setActiveTab('style');
       refreshUI();
       recordActivity();
     };
@@ -4193,7 +4303,7 @@
         cancelAiJob(true);
       }
       activeMode = 'local';
-      activeTab = 'local';
+      setActiveTab('local');
       source = content;
       filename = file.name;
       cues = parsed;
@@ -4538,6 +4648,8 @@
   loadNativeStyle();
   migrateLegacyModelSettings();
   renderProviderOptions();
+  initDetailsPersistence();
+  restorePanelPosition();
   void fetchRemoteModels();
   void fetchEpisodeLibrary(getKey());
 
@@ -4597,7 +4709,32 @@
       isEnglishLang,
       isTrackNone,
       isTrackForced,
-      isTrackSdh
+      isTrackSdh,
+      // Stage 14 additions
+      getFontScale,
+      setFontScale,
+      getFontScaleValue: () => fontScale,
+      adjustFont,
+      getPanelPosition,
+      setPanelPosition,
+      restorePanelPosition,
+      initDetailsPersistence,
+      restoreDefaultStyle,
+      getNativeStyle: () => nativeStyle,
+      getFontFamilyChoice,
+      setFontFamilyChoice,
+      getCustomFontName,
+      setCustomFontName,
+      getFontWeightChoice,
+      setFontWeightChoice,
+      getBottomOffsetPercent,
+      setBottomOffsetPercent,
+      getSubStyle,
+      setSubStyle,
+      getFilterSdh,
+      setFilterSdh,
+      getBilingualMode,
+      setBilingualMode
     };
   }
 

@@ -1611,8 +1611,8 @@ def test_stage11_auto_translation_and_style_migration():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.7, 0.3.6 or 0.3.5"
-    assert any(v in u_code for v in ("VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
@@ -2363,6 +2363,372 @@ def test_stage11_auto_translation_and_style_migration():
     print("  [PASS] Auto translation decision logic, cache priority, track selection & style migration 100% verified")
 
 
+def test_stage14_settings_persistence():
+    print("\n--- Test 21: Stage 14 - Settings & Font Scale Persistence, Episode Decoupling & Reset ---")
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    downloads_path = "/home/deck/Downloads/Cue_Native_Translator_v0.2.user.js"
+    assert os.path.exists(script_path), f"Userscript not found: {script_path}"
+
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    # 1. Static code structure checks
+    assert "@version      0.3.8" in u_code, "Userscript @version must be 0.3.8"
+    assert "VERSION = '0.3.8'" in u_code, "Userscript VERSION constant must be 0.3.8"
+    assert "cue_font_scale" in u_code, "cue_font_scale localStorage key must exist"
+    assert "function getFontScale" in u_code, "getFontScale function must exist"
+    assert "function setFontScale" in u_code, "setFontScale function must exist"
+    assert "cue_panel_position" in u_code, "cue_panel_position localStorage key must exist"
+    assert "function getPanelPosition" in u_code, "getPanelPosition function must exist"
+    assert "function setPanelPosition" in u_code, "setPanelPosition function must exist"
+    assert "function restorePanelPosition" in u_code, "restorePanelPosition function must exist"
+    assert "cue_active_tab" in u_code, "cue_active_tab localStorage key must exist"
+    assert "function getActiveTab" in u_code, "getActiveTab function must exist"
+    assert "function setActiveTab" in u_code, "setActiveTab function must exist"
+    assert "cue_details_model_open" in u_code, "cue_details_model_open key must exist"
+    assert "cue_details_source_open" in u_code, "cue_details_source_open key must exist"
+    assert "cue_details_endpoint_open" in u_code, "cue_details_endpoint_open key must exist"
+    assert "function initDetailsPersistence" in u_code, "initDetailsPersistence function must exist"
+
+    # Downloads mirror check
+    if os.path.exists(downloads_path):
+        import hashlib
+        def sha256_file(p):
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                h.update(f.read())
+            return h.hexdigest()
+        assert sha256_file(script_path) == sha256_file(downloads_path), (
+            "Downloads mirror Cue_Native_Translator_v0.2.user.js sha256 must match main repo"
+        )
+
+    # 2. node --check syntax verification
+    node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
+    print("  [PASS] node --check passed with 0 errors & static structures verified")
+
+    # 3. Node.js real script behavior simulation
+    node_test_code = f"""
+    (async () => {{
+    const fs = require('fs');
+    const vm = require('vm');
+    const assert = require('assert');
+
+    const scriptPath = {json.dumps(script_path)};
+    const scriptCode = fs.readFileSync(scriptPath, 'utf-8');
+
+    const elements = {{}};
+    const mockElement = (id = '') => {{
+      if (id && elements[id]) return elements[id];
+      const listeners = {{}};
+      const el = {{
+        id,
+        style: {{}},
+        offsetWidth: id === 'panel' ? 340 : 100,
+        offsetHeight: id === 'panel' ? 420 : 100,
+        classList: {{
+          _set: new Set(),
+          add(c) {{ this._set.add(c); }},
+          remove(c) {{ this._set.delete(c); }},
+          toggle(c, v) {{
+            if (v === undefined) {{
+              if (this._set.has(c)) this._set.delete(c); else this._set.add(c);
+            }} else {{
+              if (v) this._set.add(c); else this._set.delete(c);
+            }}
+          }},
+          contains(c) {{ return this._set.has(c); }}
+        }},
+        appendChild() {{}},
+        removeChild() {{}},
+        replaceWith() {{}},
+        remove() {{}},
+        setAttribute() {{}},
+        getAttribute() {{ return ''; }},
+        querySelectorAll(sel) {{
+          if (sel === '.weight-btn') return [mockElement('w1'), mockElement('w2')];
+          if (sel === '.sub-style-btn') return [mockElement('s1'), mockElement('s2')];
+          return [];
+        }},
+        querySelector() {{ return null; }},
+        getElementById(childId) {{ return mockElement(childId); }},
+        addEventListener(event, fn) {{
+          if (!listeners[event]) listeners[event] = [];
+          listeners[event].push(fn);
+        }},
+        removeEventListener(event, fn) {{
+          if (listeners[event]) listeners[event] = listeners[event].filter(f => f !== fn);
+        }},
+        dispatchEvent(event) {{
+          const type = typeof event === 'string' ? event : event.type;
+          const fns = listeners[type] || [];
+          fns.forEach(fn => fn(typeof event === 'string' ? {{ type: event, target: this }} : event));
+        }},
+        getBoundingClientRect() {{
+          return {{ left: parseFloat(this.style.left) || 100, top: parseFloat(this.style.top) || 100, width: 340, height: 420 }};
+        }},
+        textContent: '',
+        innerHTML: '',
+        value: '',
+        checked: false,
+        hidden: false,
+        open: false,
+        dataset: {{}},
+        attachShadow() {{ return shadowHost; }}
+      }};
+      if (id) elements[id] = el;
+      return el;
+    }};
+
+    const shadowHost = {{
+      getElementById(id) {{ return mockElement(id); }},
+      querySelectorAll(sel) {{ return mockElement('panel').querySelectorAll(sel); }},
+      activeElement: null
+    }};
+
+    const storage = {{}};
+    const ctx = {{
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 123,
+      clearInterval: () => {{}},
+      performance,
+      TextEncoder,
+      TextDecoder,
+      URL,
+      crypto: require('crypto').webcrypto,
+      DOMParser: class {{
+        parseFromString() {{
+          return {{ getElementsByTagName: () => [], getElementsByTagNameNS: () => [] }};
+        }}
+      }},
+      location: {{ pathname: '/watch/80001001', href: 'https://www.netflix.com/watch/80001001' }},
+      history: {{ pushState() {{}}, replaceState() {{}} }},
+      localStorage: {{
+        getItem(k) {{ return storage[k] ?? null; }},
+        setItem(k, v) {{ storage[k] = String(v); }},
+        removeItem(k) {{ delete storage[k]; }}
+      }},
+      fetch: async () => ({{
+        ok: true,
+        json: async () => ({{ providers: [], versions: [] }})
+      }}),
+      XMLHttpRequest: class {{
+        open() {{}}
+        send() {{}}
+      }},
+      Reflect
+    }};
+
+    ctx.window = ctx;
+    ctx.window.innerWidth = 1920;
+    ctx.window.innerHeight = 1080;
+    ctx.document = {{
+      fullscreenElement: null,
+      body: mockElement('body'),
+      head: mockElement('head'),
+      createElement: (tag) => mockElement(tag),
+      getElementById: (id) => mockElement(id),
+      querySelector: () => mockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {{}},
+      removeEventListener: () => {{}},
+      title: 'Netflix'
+    }};
+
+    ctx.window.netflix = {{
+      appContext: {{
+        state: {{
+          playerApp: {{
+            getAPI: () => ({{
+              videoPlayer: {{
+                getAllPlayerSessionIds: () => ['watch-80001001'],
+                getVideoPlayerBySessionId: () => ({{
+                  getMovieId: () => 80001001,
+                  getTimedTextTrackList: () => [],
+                  setTimedTextTrack: () => {{}}
+                }})
+              }}
+            }})
+          }}
+        }}
+      }},
+      player: {{ MediaSession: [] }}
+    }};
+
+    vm.runInNewContext(scriptCode, ctx);
+    const t = ctx.window.__cueTestContext;
+    assert.ok(t, '__cueTestContext must be exported');
+
+    // ==========================================
+    // 1. Font Scale Persistence: adjustFont & getFontScale
+    // ==========================================
+    assert.strictEqual(t.getFontScale(), 1.0, 'Default font scale must be 1.0');
+    t.adjustFont(0.05);
+    assert.strictEqual(t.getFontScale(), 1.05, 'adjustFont(+0.05) must update fontScale to 1.05');
+    assert.strictEqual(storage['cue_font_scale'], '1.05', 'cue_font_scale in localStorage must be 1.05');
+    assert.strictEqual(t.getFontScaleValue(), 1.05, 'Memory fontScale must be 1.05');
+    assert.strictEqual(elements['size'].textContent, '105%', 'UI #size must show 105%');
+
+    // Clamping limits [0.5, 2.0]
+    t.adjustFont(5.0);
+    assert.strictEqual(t.getFontScale(), 2.0, 'Font scale must clamp to max 2.0');
+    t.adjustFont(-5.0);
+    assert.strictEqual(t.getFontScale(), 0.5, 'Font scale must clamp to min 0.5');
+
+    // Reset back to 1.05 for next scenario
+    t.setFontScale(1.05);
+    assert.strictEqual(t.getFontScale(), 1.05);
+
+    // ==========================================
+    // 2. Episode Switching: restore(nextVid) inherits global fontScale
+    // ==========================================
+    t.restore('80009999');
+    assert.strictEqual(t.getFontScaleValue(), 1.05, 'Switching episode must inherit global fontScale 1.05, not reset to 1.0');
+    assert.strictEqual(t.getFontScale(), 1.05);
+
+    // Episode with explicit custom saved.fontScale
+    storage['nf-subtitles-v3:80008888'] = JSON.stringify({{
+      videoId: '80008888',
+      fontScale: 1.25,
+      offset: 0
+    }});
+    t.restore('80008888');
+    assert.strictEqual(t.getFontScaleValue(), 1.25, 'Episode with explicit saved.fontScale must restore its custom fontScale');
+
+    // ==========================================
+    // 3. Save Decoupling: Empty cues does not wipe fontScale
+    // ==========================================
+    t.setFontScale(1.05);
+    t.setCues([]);
+    t.adjustFont(0.05); // -> 1.10
+    assert.strictEqual(t.getFontScale(), 1.10);
+    t.save();
+    // Even if episode key was removed due to empty source/cues/offset, cue_font_scale stays 1.10
+    assert.strictEqual(storage['cue_font_scale'], '1.1', 'save() with empty cues must NOT erase cue_font_scale');
+    assert.strictEqual(t.getFontScale(), 1.10);
+
+    // Offset preservation when cues are empty
+    t.adjustOffset(1.5);
+    t.save();
+    const curVid = t.getActiveVideoId();
+    const savedWithOffset = JSON.parse(storage['nf-subtitles-v3:' + curVid] || 'null');
+    assert.ok(savedWithOffset, 'Episode with offset !== 0 must be preserved even if cues empty');
+    assert.strictEqual(savedWithOffset.offset, 1.5);
+    t.adjustOffset(-1.5);
+
+    // ==========================================
+    // 4. One-Click Style Reset: restoreDefaultStyle()
+    // ==========================================
+    t.setFontScale(1.4);
+    t.setFontFamilyChoice('songti');
+    t.setCustomFontName('SimSun');
+    t.setFontWeightChoice('300');
+    t.setBottomOffsetPercent(15);
+    t.setSubStyle('gold');
+    t.setFilterSdh(false);
+    t.setBilingualMode(false);
+    storage['nf-subtitles-v3:native-style'] = JSON.stringify({{ fontPx: 40 }});
+
+    t.restoreDefaultStyle();
+
+    assert.strictEqual(t.getFontScale(), 1.0, 'restoreDefaultStyle must reset fontScale to 1.0');
+    assert.strictEqual(t.getFontFamilyChoice(), 'default', 'restoreDefaultStyle must reset fontFamily to default');
+    assert.strictEqual(t.getCustomFontName(), '', 'restoreDefaultStyle must clear custom font name');
+    assert.strictEqual(t.getFontWeightChoice(), '600', 'restoreDefaultStyle must reset fontWeight to 600');
+    assert.strictEqual(t.getBottomOffsetPercent(), 0, 'restoreDefaultStyle must reset bottomOffsetPercent to 0');
+    assert.strictEqual(t.getSubStyle(), 'silver', 'restoreDefaultStyle must reset subStyle to silver');
+    assert.strictEqual(t.getFilterSdh(), true, 'restoreDefaultStyle must reset filterSdh to true');
+    assert.strictEqual(t.getBilingualMode(), true, 'restoreDefaultStyle must reset bilingualMode to true');
+    assert.strictEqual(t.getNativeStyle(), null, 'restoreDefaultStyle must clear nativeStyle');
+    assert.strictEqual(storage['nf-subtitles-v3:native-style'], undefined, 'native-style must be removed from localStorage');
+    assert.strictEqual(elements['size'].textContent, '100%', 'UI size must show 100%');
+    assert.ok(elements['status'].textContent.includes('已恢复所有字幕样式为默认配置'), 'Status must show reset confirmation');
+
+    // ==========================================
+    // 5. Panel Position: getPanelPosition, setPanelPosition & restorePanelPosition
+    // ==========================================
+    // Normal position
+    t.setPanelPosition({{ left: 300, top: 200 }});
+    assert.strictEqual(t.getPanelPosition().left, 300);
+    assert.strictEqual(t.getPanelPosition().top, 200);
+    t.restorePanelPosition();
+    assert.strictEqual(elements['panel'].style.left, '300px');
+    assert.strictEqual(elements['panel'].style.top, '200px');
+    assert.strictEqual(elements['panel'].style.right, 'auto');
+
+    // Negative out-of-bounds protection (clamps to min 8)
+    t.setPanelPosition({{ left: -100, top: -50 }});
+    t.restorePanelPosition();
+    assert.strictEqual(elements['panel'].style.left, '8px');
+    assert.strictEqual(elements['panel'].style.top, '8px');
+
+    // Overflow protection (clamps to win - width - 8)
+    // winWidth: 1920, panel width: 340 -> max 1572
+    // winHeight: 1080, panel height: 420 -> max 652
+    t.setPanelPosition({{ left: 4000, top: 4000 }});
+    t.restorePanelPosition();
+    assert.strictEqual(elements['panel'].style.left, '1572px');
+    assert.strictEqual(elements['panel'].style.top, '652px');
+
+    // ==========================================
+    // 6. Details Open State Persistence
+    // ==========================================
+    const elModel = elements['ai-model-details'] || elements['details-model'];
+    const elSource = elements['ai-source-details'] || elements['details-source'];
+    const elEndpoint = elements['ai-config-details'] || elements['details-endpoint'];
+
+    assert.ok(elModel, 'Model details element must exist');
+    assert.ok(elSource, 'Source details element must exist');
+    assert.ok(elEndpoint, 'Endpoint details element must exist');
+
+    elModel.open = true;
+    elModel.dispatchEvent('toggle');
+    assert.strictEqual(storage['cue_details_model_open'], 'true', 'cue_details_model_open must persist true');
+
+    elSource.open = true;
+    elSource.dispatchEvent('toggle');
+    assert.strictEqual(storage['cue_details_source_open'], 'true', 'cue_details_source_open must persist true');
+
+    elEndpoint.open = false;
+    elEndpoint.dispatchEvent('toggle');
+    assert.strictEqual(storage['cue_details_endpoint_open'], 'false', 'cue_details_endpoint_open must persist false');
+
+    // Re-init details persistence to verify restoration
+    elModel.open = false;
+    t.initDetailsPersistence();
+    assert.strictEqual(elModel.open, true, 'elModel.open must be restored from localStorage');
+
+    // ==========================================
+    // 7. Active Tab Persistence: cue_active_tab
+    // ==========================================
+    assert.strictEqual(t.getActiveTab(), 'ai', 'Default active tab is ai');
+    elements['btn-tab-style'].onclick();
+    assert.strictEqual(t.getActiveTab(), 'style');
+    assert.strictEqual(storage['cue_active_tab'], 'style', 'cue_active_tab must persist style');
+    assert.strictEqual(elements['section-style-mode'].hidden, false);
+
+    elements['btn-mode-local'].onclick();
+    assert.strictEqual(t.getActiveTab(), 'local');
+    assert.strictEqual(storage['cue_active_tab'], 'local', 'cue_active_tab must persist local');
+    assert.strictEqual(elements['section-local-mode'].hidden, false);
+
+    elements['btn-mode-ai'].onclick();
+    assert.strictEqual(t.getActiveTab(), 'ai');
+    assert.strictEqual(storage['cue_active_tab'], 'ai', 'cue_active_tab must persist ai');
+    assert.strictEqual(elements['section-ai-mode'].hidden, false);
+
+    console.log('NODE_STAGE14_ALL_SCENARIOS_PASSED');
+    }})().catch(e => {{ console.error(e); process.exit(1); }});
+    """
+
+    res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node stage 14 test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "NODE_STAGE14_ALL_SCENARIOS_PASSED" in res.stdout, f"Expected completion token in output: {res.stdout}"
+    print("  [PASS] Font scale, panel position, details open, active tab & reset defaults 100% verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -2385,8 +2751,9 @@ def main():
         test_stage8_fast_batch_progress_and_userscript()
         test_stage8_episode_switching_and_isolation()
         test_stage11_auto_translation_and_style_migration()
+        test_stage14_settings_persistence()
         print("\n==========================================")
-        print("🎉 ALL 20 TESTS PASSED SUCCESSFULLY! (20/20)")
+        print("🎉 ALL 21 TESTS PASSED SUCCESSFULLY! (21/21)")
         print("==========================================")
         return 0
     except Exception as e:
