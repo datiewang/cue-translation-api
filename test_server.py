@@ -1178,16 +1178,17 @@ def test_stage8_fast_batch_progress_and_userscript():
     
     prog = job_prog.to_progress_dict()
     assert prog["completedCues"] == 0, f"completedCues should be 0, got {prog['completedCues']}"
-    assert prog["percent"] > 0.0, f"percent should be > 0 while running, got {prog['percent']}"
+    assert prog["percent"] == 0.0, f"Real completed percent should be 0.0 when 0 cues completed, got {prog['percent']}"
+    assert prog["estimatedPercent"] > 0.0, f"estimatedPercent should be > 0 while running with in-flight batches, got {prog['estimatedPercent']}"
     assert prog["elapsedSec"] >= 6, f"elapsedSec should be >= 6, got {prog['elapsedSec']}"
     assert prog["inFlightBatches"] == 1, f"inFlightBatches should be 1, got {prog['inFlightBatches']}"
-    assert "已耗时" in prog["message"] and "6s" in prog["message"], f"Unexpected message: {prog['message']}"
+    assert "在途估算中" in prog["message"] and "6s" in prog["message"], f"Unexpected message: {prog['message']}"
 
     # Also test completed status
     job_prog.status = "completed"
     prog_done = job_prog.to_progress_dict()
     assert prog_done["percent"] == 100.0
-    print("  [PASS] to_progress_dict() in-flight smooth percent, elapsedSec & inFlightBatches verified")
+    print("  [PASS] to_progress_dict() real percent fact, in-flight estimation & inFlightBatches verified")
 
     # 3. Split-half retry on timeout
     import re
@@ -1254,206 +1255,347 @@ def test_stage8_episode_switching_and_isolation():
     assert "Refusing to apply subtitles from video" in u_code, "applyTranslatedCues must reject cross-episode cues"
     assert "Discarding library response for outdated episode" in u_code, "fetchEpisodeLibrary must discard outdated responses"
 
-    # 2. Node.js headless behavior simulation
-    node_test_code = """
+    assert "detectVideoIdentity" in u_code, "detectVideoIdentity must exist"
+    assert "isCurrentVideoConfirmed" in u_code, "isCurrentVideoConfirmed must exist"
+
+    # 2. Node.js real production userscript behavior simulation
+    node_test_code = f"""
+    (async () => {{
+    const fs = require('fs');
+    const vm = require('vm');
     const assert = require('assert');
 
-    // Simulate minimal browser environment
-    let location = { pathname: '/watch/80001001' };
-    let localStorageData = {};
-    const localStorage = {
-      getItem(k) { return localStorageData[k] || null; },
-      setItem(k, v) { localStorageData[k] = String(v); },
-      removeItem(k) { delete localStorageData[k]; }
-    };
+    const scriptPath = {json.dumps(script_path)};
+    const scriptCode = fs.readFileSync(scriptPath, 'utf-8');
 
-    let activeVideoId = '';
-    let playbackEpoch = 0;
-    let cues = [];
-    let capturedEntries = [];
-    let episodeVersions = [];
-    let activeJobId = null;
-    let pollIntervalTimer = null;
-    let statusMessage = '';
-    let currentEpisodeMeta = {};
+    const mockElement = () => ({{
+      style: {{}},
+      classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+      appendChild() {{}},
+      removeChild() {{}},
+      replaceWith() {{}},
+      remove() {{}},
+      setAttribute() {{}},
+      getAttribute() {{ return ''; }},
+      querySelectorAll() {{ return []; }},
+      querySelector() {{ return null; }},
+      getElementById() {{ return mockElement(); }},
+      addEventListener() {{}},
+      removeEventListener() {{}},
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      dataset: {{}},
+      attachShadow() {{ return mockElement(); }}
+    }});
 
-    function detectCurrentVideoId() {
-      const m = location.pathname.match(/\\/watch\\/(\\d+)/);
-      return m ? m[1] : '';
-    }
+    const storage = {{}};
+    let fetchResolves = [];
+    const originalMockFetch = function(url) {{
+      if (url.includes('/health') || url.includes('/models') || url.includes('/library')) {{
+        return Promise.resolve({{ ok: true, json: async () => ({{ versions: [] }}) }});
+      }}
+      return new Promise((resolve) => {{
+        fetchResolves.push({{
+          url,
+          deliver(customText) {{
+            resolve({{
+              ok: true,
+              url,
+              headers: {{
+                get(h) {{
+                  if (h.toLowerCase() === 'content-type') return 'text/vtt';
+                  if (h.toLowerCase() === 'content-length') return '100';
+                  return '';
+                }}
+              }},
+              clone() {{
+                return {{
+                  body: null,
+                  arrayBuffer: async () => new TextEncoder().encode(customText || 'WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nHello')
+                }};
+              }}
+            }});
+          }}
+        }});
+      }});
+    }};
 
-    function extractEpisodeMeta() {
-      const vid = activeVideoId || detectCurrentVideoId();
-      return {
-        showTitle: 'Test Show',
-        epTitle: vid === '80001001' ? 'Episode 1' : 'Episode 2',
-        displayTitle: 'Test Show',
-        displaySub: vid === '80001001' ? 'Episode 1 · ID: 80001001' : 'Episode 2 · ID: 80001002'
-      };
-    }
+    let xhrResolves = [];
+    class MockXHR {{
+      constructor() {{
+        this.listeners = {{}};
+        this.status = 200;
+        this.responseType = 'text';
+        this.responseText = '';
+        this.responseURL = '';
+      }}
+      addEventListener(evt, fn) {{
+        this.listeners[evt] = fn;
+      }}
+      open(method, url) {{
+        this.responseURL = url;
+      }}
+      send() {{
+        xhrResolves.push(this);
+      }}
+      getResponseHeader(h) {{
+        if (h.toLowerCase() === 'content-type') return 'text/vtt';
+        if (h.toLowerCase() === 'content-length') return '100';
+        return '';
+      }}
+      triggerLoadEnd(text) {{
+        this.responseText = text || 'WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nHello XHR';
+        if (this.listeners['loadend']) this.listeners['loadend']();
+      }}
+    }}
 
-    function cancelAiJob() {
-      activeJobId = null;
-      if (pollIntervalTimer) {
-        clearInterval(pollIntervalTimer);
-        pollIntervalTimer = null;
-      }
-    }
+    let playerMovieId = 80001001;
+    let currentTracks = [{{ trackId: 't1', bcp47: 'ja', displayName: 'Japanese' }}];
 
-    function restore(vid) {
-      const raw = localStorage.getItem('cue_' + vid);
-      if (raw) {
-        try {
-          const d = JSON.parse(raw);
-          if (d.cues) cues = d.cues;
-        } catch (e) {}
-      }
-    }
+    const ctx = {{
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 123,
+      clearInterval: () => {{}},
+      performance,
+      TextEncoder,
+      TextDecoder,
+      crypto: require('crypto').webcrypto,
+      DOMParser: class {{
+        parseFromString() {{
+          return {{
+            getElementsByTagName: () => [],
+            getElementsByTagNameNS: () => []
+          }};
+        }}
+      }},
+      location: {{ pathname: '/watch/80001001', href: 'https://www.netflix.com/watch/80001001' }},
+      history: {{ pushState() {{}}, replaceState() {{}} }},
+      localStorage: {{
+        getItem(k) {{ return storage[k] || null; }},
+        setItem(k, v) {{ storage[k] = String(v); }},
+        removeItem(k) {{ delete storage[k]; }}
+      }},
+      XMLHttpRequest: MockXHR,
+      fetch: originalMockFetch,
+      Reflect
+    }};
 
-    function save() {
-      if (!activeVideoId || !/^\\d+$/.test(String(activeVideoId))) return;
-      localStorage.setItem('cue_' + activeVideoId, JSON.stringify({ videoId: activeVideoId, cues }));
-    }
+    ctx.window = ctx;
+    ctx.document = {{
+      fullscreenElement: null,
+      body: mockElement(),
+      head: mockElement(),
+      createElement: () => mockElement(),
+      getElementById: () => mockElement(),
+      querySelector: () => mockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {{}},
+      removeEventListener: () => {{}},
+      title: 'Netflix'
+    }};
 
-    let libraryFetchResolves = [];
-    async function fetchEpisodeLibrary(vid, expectedEpoch) {
-      const epochAtStart = expectedEpoch;
-      return new Promise((resolve) => {
-        libraryFetchResolves.push({
-          vid,
-          epochAtStart,
-          deliver(versions) {
-            if (vid !== activeVideoId || epochAtStart !== playbackEpoch) {
-              resolve({ discarded: true });
-              return;
-            }
-            episodeVersions = versions;
-            resolve({ discarded: false });
-          }
-        });
-      });
-    }
+    ctx.window.netflix = {{
+      appContext: {{
+        state: {{
+          playerApp: {{
+            getAPI: () => ({{
+              videoPlayer: {{
+                getAllPlayerSessionIds: () => ['watch-' + playerMovieId],
+                getVideoPlayerBySessionId: () => ({{
+                  getMovieId: () => playerMovieId,
+                  getTimedTextTrackList: () => currentTracks
+                }})
+              }}
+            }})
+          }}
+        }}
+      }},
+      player: {{
+        MediaSession: [
+          {{ trackId: 't1', urls: ['https://ipv4-c001.nflxvideo.net/track1.vtt'] }},
+          {{ trackId: 't2', urls: ['https://ipv4-c001.nflxvideo.net/track2.vtt'] }}
+        ]
+      }}
+    }};
 
-    function syncPlaybackContext(force = false) {
-      const curVid = detectCurrentVideoId();
-      const isWatch = /^\\/watch\\/\\d+/.test(location.pathname);
+    vm.runInNewContext(scriptCode, ctx);
+    const t = ctx.window.__cueTestContext;
+    assert.ok(t, 'window.__cueTestContext must be exported by real userscript');
 
-      if (!curVid || !isWatch) {
-        if (activeVideoId || force) {
-          playbackEpoch++;
-          cancelAiJob();
-          activeVideoId = '';
-          cues = [];
-          capturedEntries.length = 0;
-          episodeVersions = [];
-          currentEpisodeMeta = { displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
-        }
-        return;
-      }
+    // === Scenario 1: Initial Play on Episode A (80001001) ===
+    assert.strictEqual(t.getActiveVideoId(), '80001001');
+    assert.strictEqual(t.getPlaybackEpoch(), 1);
+    assert.strictEqual(t.getCurrentIdentity().status, 'confirmed');
+    const meta1 = t.extractEpisodeMeta();
+    assert.ok(meta1.displaySub.includes('ID: 80001001'), 'displaySub must contain video ID');
 
-      if (curVid !== activeVideoId) {
-        playbackEpoch++;
-        const currentEpoch = playbackEpoch;
-        cancelAiJob();
+    // Save state on Episode A
+    t.setCues([{{ id: 'c1', text: 'A1', origText: 'A1' }}]);
+    t.save();
+    assert.ok(storage['nf-subtitles-v3:80001001'], 'Storage must save confirmed Episode A state');
 
-        activeVideoId = curVid;
-        cues = [];
-        capturedEntries.length = 0;
-        episodeVersions = [];
-        currentEpisodeMeta = extractEpisodeMeta();
-        restore(curVid);
-        void fetchEpisodeLibrary(curVid, currentEpoch);
-      }
-    }
+    // === Scenario 2: Episode Switch A -> B ===
+    ctx.location.pathname = '/watch/80001002';
+    playerMovieId = 80001002;
+    currentTracks = [{{ trackId: 't2', bcp47: 'en', displayName: 'English' }}];
+    t.syncPlaybackContext();
 
-    function applyTranslatedCues(rawCues, translations, boundVideoId) {
-      if (boundVideoId && String(boundVideoId) !== String(activeVideoId)) {
-        return false;
-      }
-      cues = translations.map(t => ({ id: t.id, text: t.text }));
-      return true;
-    }
+    assert.strictEqual(t.getActiveVideoId(), '80001002');
+    assert.strictEqual(t.getPlaybackEpoch(), 2);
+    assert.strictEqual(t.getCues().length, 0, 'Cues must clear on episode switch');
+    assert.strictEqual(t.getCapturedEntries().length, 0, 'Captured entries must clear on switch');
 
-    function applyLibraryVersion(ver) {
-      if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) return false;
-      if (!activeVideoId || (ver.videoId && String(ver.videoId) !== String(activeVideoId))) {
-        return false;
-      }
-      cues = ver.cues.slice();
-      return true;
-    }
+    // === Scenario 3: Delayed Fetch response from Episode A arrives while on Episode B ===
+    // Initiate fetch for A (while on A)
+    ctx.location.pathname = '/watch/80001001';
+    playerMovieId = 80001001;
+    t.syncPlaybackContext();
+    const epA_epoch = t.getPlaybackEpoch();
+    assert.strictEqual(epA_epoch, 3);
 
-    // --- Scenario 1: Initial load on Video A (80001001) ---
-    syncPlaybackContext();
-    assert.strictEqual(activeVideoId, '80001001', 'activeVideoId should be 80001001');
-    assert.strictEqual(playbackEpoch, 1, 'Initial playbackEpoch should be 1');
-    assert.strictEqual(currentEpisodeMeta.epTitle, 'Episode 1');
+    // Fetch for A initiated
+    const fetchPromiseA = ctx.window.fetch('https://ipv4-c001.nflxvideo.net/sub_A.vtt');
+    const fetchReqA = fetchResolves[fetchResolves.length - 1];
 
-    // Simulate capturing and saving cues on Video A
-    capturedEntries.push({ id: 'entry1', videoId: '80001001', epoch: 1, count: 5 });
-    cues = [{ id: 'c1', text: 'A集字幕1' }, { id: 'c2', text: 'A集字幕2' }];
-    save();
+    // Switch to B before A delivers
+    ctx.location.pathname = '/watch/80001002';
+    playerMovieId = 80001002;
+    t.syncPlaybackContext();
+    assert.strictEqual(t.getPlaybackEpoch(), 4);
 
-    // Start an AI Job for Video A
-    activeJobId = 'job_A_999';
-    const jobA_vid = activeVideoId;
-    const jobA_epoch = playbackEpoch;
+    // Deliver delayed fetch response for A
+    fetchReqA.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nSubtitle from A');
+    await fetchPromiseA;
+    assert.strictEqual(t.getCapturedEntries().length, 0, 'Delayed fetch from A must NOT be captured as B!');
 
-    // --- Scenario 2: User switches to Video B (80001002) ---
-    location.pathname = '/watch/80001002';
-    syncPlaybackContext();
-    assert.strictEqual(activeVideoId, '80001002', 'activeVideoId should now be 80001002');
-    assert.strictEqual(playbackEpoch, 2, 'playbackEpoch should have incremented to 2');
-    assert.strictEqual(currentEpisodeMeta.epTitle, 'Episode 2');
-    assert.strictEqual(cues.length, 0, 'Cues should be empty for new episode before load/translate');
-    assert.strictEqual(capturedEntries.length, 0, 'Captured entries should be cleared');
-    assert.strictEqual(activeJobId, null, 'Active job should be cancelled on switch');
+    // === Scenario 4: Delayed XHR response from Episode A ===
+    ctx.location.pathname = '/watch/80001001';
+    playerMovieId = 80001001;
+    t.syncPlaybackContext();
 
-    // --- Scenario 3: Late network responses for Video A arrive while on Video B ---
-    // 3a. Late translation stream / completion callback for Video A
-    const appliedA = applyTranslatedCues(
-      [{ id: 'c1' }, { id: 'c2' }],
-      [{ id: 'c1', text: '迟到的A集翻译1' }],
-      jobA_vid
+    const xhrA = new ctx.window.XMLHttpRequest();
+    xhrA.open('GET', 'https://ipv4-c001.nflxvideo.net/xhr_sub_A.vtt');
+
+    // Switch to B before send
+    ctx.location.pathname = '/watch/80001002';
+    playerMovieId = 80001002;
+    t.syncPlaybackContext();
+
+    xhrA.send();
+    const pendingXhr = xhrResolves[xhrResolves.length - 1];
+    pendingXhr.triggerLoadEnd('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nXHR A');
+    assert.strictEqual(t.getCapturedEntries().length, 0, 'Delayed XHR opened on A must NOT be captured on B!');
+
+    // === Scenario 5: Rapid A -> B -> A Switch ===
+    ctx.location.pathname = '/watch/80001001';
+    playerMovieId = 80001001;
+    t.syncPlaybackContext();
+    const epochA_visit1 = t.getPlaybackEpoch();
+
+    // Initiate fetch at epochA_visit1
+    const fetchA_v1 = ctx.window.fetch('https://ipv4-c001.nflxvideo.net/sub_A_v1.vtt');
+    const reqA_v1 = fetchResolves[fetchResolves.length - 1];
+
+    // Switch to B
+    ctx.location.pathname = '/watch/80001002';
+    playerMovieId = 80001002;
+    t.syncPlaybackContext();
+
+    // Switch back to A (new epoch!)
+    ctx.location.pathname = '/watch/80001001';
+    playerMovieId = 80001001;
+    t.syncPlaybackContext();
+    const epochA_visit2 = t.getPlaybackEpoch();
+    assert.ok(epochA_visit2 > epochA_visit1, 'Re-entering A must increment epoch');
+
+    // Deliver delayed fetch from first visit to A
+    reqA_v1.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nA v1 late');
+    await fetchA_v1;
+    assert.strictEqual(t.getCapturedEntries().length, 0, 'Delayed response from earlier epoch of A must be dropped in A -> B -> A!');
+
+    // === Scenario 6: URL vs Player Conflict (Defect 2) ===
+    ctx.location.pathname = '/watch/80001001';
+    playerMovieId = 80001002; // Mismatch!
+    t.syncPlaybackContext();
+
+    const identConflict = t.getCurrentIdentity();
+    assert.strictEqual(identConflict.status, 'conflict', 'Identity must be conflict when URL != Player');
+    const metaConflict = t.extractEpisodeMeta();
+    assert.ok(metaConflict.displayTitle.includes('冲突'), 'Title must indicate conflict');
+    assert.ok(metaConflict.displaySub.includes('ID冲突'), 'displaySub must detail conflict');
+
+    // Verify that saving and applying subtitles are blocked during conflict
+    storage['nf-subtitles-v3:80001001'] = null;
+    t.save();
+    assert.strictEqual(storage['nf-subtitles-v3:80001001'], null, 'save() must not write during conflict');
+    const appliedConflict = t.applyTranslatedCues([{{ id: 'c1', text: 'raw' }}], [{{ id: 'c1', text: 'trans' }}], '80001001');
+    assert.strictEqual(appliedConflict, false, 'applyTranslatedCues must reject during conflict');
+
+    // === Scenario 7: Subtitle Prefetch & Attribution (Defect 3) ===
+    // Restore matching identity for 80001001
+    playerMovieId = 80001001;
+    t.syncPlaybackContext();
+    assert.strictEqual(t.getCurrentIdentity().status, 'confirmed');
+
+    // 7a. Prefetch for next episode (URL carries movieId=80001002)
+    const entryPrefetch = t.storeCapturedEntry(
+      'https://ipv4-c001.nflxvideo.net/?movieId=80001002&o=1',
+      new TextEncoder().encode('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nPrefetch B'),
+      'fetch',
+      '80001001',
+      t.getPlaybackEpoch()
     );
-    assert.strictEqual(appliedA, false, 'Late translations from Video A must be rejected on Video B');
-    assert.strictEqual(cues.length, 0, 'Cues on Video B must remain uncontaminated');
+    assert.strictEqual(entryPrefetch, null, 'Prefetch for different videoId must be dropped');
 
-    // 3b. Late library response for Video A arrives
-    const pendingReqA = libraryFetchResolves.find(r => r.vid === '80001001' && r.epochAtStart === 1);
-    assert.ok(pendingReqA, 'Pending library request for Video A should exist');
-    pendingReqA.deliver([{ videoId: '80001001', model: 'gemini', cues: [{ text: '库A' }] }]);
-    assert.strictEqual(episodeVersions.length, 0, 'Episode B library must not be contaminated by Video A response');
+    // 7b. Sniffed generic network subtitle (unverified)
+    const entryGeneric = t.storeCapturedEntry(
+      'https://ipv4-c001.nflxvideo.net/?o=1',
+      new TextEncoder().encode('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nGeneric'),
+      'fetch',
+      '80001001',
+      t.getPlaybackEpoch()
+    );
+    assert.ok(entryGeneric, 'Generic subtitle parsed');
+    assert.strictEqual(entryGeneric.attribution, 'unverified', 'Generic sniff must be unverified');
 
-    // 3c. Attempt to apply a version belonging to Video A onto Video B
-    const appliedVerA = applyLibraryVersion({ videoId: '80001001', cues: [{ text: '旧版A' }] });
-    assert.strictEqual(appliedVerA, false, 'applyLibraryVersion must reject mismatched videoId');
-    assert.strictEqual(cues.length, 0, 'Cues must remain empty');
+    // 7c. Explicit track capture via captureSelected (verified)
+    currentTracks = [{{ trackId: 't1', bcp47: 'ja', displayName: 'Japanese' }}];
+    const entryVerified = t.storeCapturedEntry(
+      'https://ipv4-c001.nflxvideo.net/track1.vtt',
+      new TextEncoder().encode('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nVerified'),
+      'player',
+      '80001001',
+      t.getPlaybackEpoch(),
+      {{ lang: 'ja', trackId: 't1', verified: true }}
+    );
+    assert.strictEqual(entryVerified.attribution, 'verified', 'Player track must be verified');
+    assert.strictEqual(t.getSelectedEntryId(), entryVerified.id, 'Verified entry must be auto-selected');
 
-    // --- Scenario 4: Switch A -> B -> A ---
-    // User switches back to Video A (80001001)
-    location.pathname = '/watch/80001001';
-    syncPlaybackContext();
-    assert.strictEqual(activeVideoId, '80001001');
-    assert.strictEqual(playbackEpoch, 3, 'playbackEpoch must advance to 3 on re-entering Video A');
-    assert.strictEqual(cues.length, 2, 'Restored previous saved cues for Video A');
-    assert.strictEqual(cues[0].text, 'A集字幕1');
+    // === Scenario 8: Same-Episode Language Switching ===
+    const entryEn = t.storeCapturedEntry(
+      'https://ipv4-c001.nflxvideo.net/track2.vtt',
+      new TextEncoder().encode('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nEnglish Track'),
+      'player',
+      '80001001',
+      t.getPlaybackEpoch(),
+      {{ lang: 'en', trackId: 't2', verified: true }}
+    );
+    assert.strictEqual(entryEn.lang, 'en');
+    const entries = t.getCapturedEntries();
+    assert.strictEqual(entries.length, 3, 'Both languages and generic entry stored separately');
 
-    // Very delayed response from Epoch 1 (first visit to Video A) arrives during Epoch 3
-    let discardedEpoch1 = false;
-    if (jobA_epoch !== playbackEpoch) {
-      discardedEpoch1 = true;
-    }
-    assert.strictEqual(discardedEpoch1, true, 'Callback from earlier epoch of same video must be discarded');
-
-    // --- Scenario 5: User leaves player to /browse ---
-    location.pathname = '/browse';
-    syncPlaybackContext();
-    assert.strictEqual(activeVideoId, '', 'activeVideoId must clear on non-watch pages');
-    assert.strictEqual(cues.length, 0, 'Cues must clear');
-    assert.strictEqual(currentEpisodeMeta.displayTitle, '未在播放');
+    // === Scenario 9: Leaving to /browse ===
+    ctx.location.pathname = '/browse';
+    playerMovieId = null;
+    t.syncPlaybackContext();
+    assert.strictEqual(t.getActiveVideoId(), '');
+    assert.strictEqual(t.getCurrentIdentity().status, 'none');
 
     console.log('NODE_EPISODE_ISOLATION_OK');
+    }})().catch(e => {{ console.error(e); process.exit(1); }});
     """
 
     res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)

@@ -1465,15 +1465,22 @@ class Job:
                 est_ratio = min(0.85, batch_elapsed / expected_sec)
                 in_flight_cues += len(b["cues"]) * est_ratio
 
+            real_percent = round(min(99.0, (self.completed_cues / self.total_cues * 100.0)), 1) if self.total_cues > 0 else 0.0
+            effective_cues = self.completed_cues + in_flight_cues
+            est_percent = round(min(99.0, max(real_percent, effective_cues / self.total_cues * 100.0)), 1) if self.total_cues > 0 else 0.0
+
             if self.status == "completed":
                 display_percent = 100.0
+                estimated_percent = 100.0
                 msg = self.message
             elif self.status == "running" and self.total_cues > 0:
-                effective_cues = self.completed_cues + in_flight_cues
-                display_percent = round(min(99.0, max(0.8, effective_cues / self.total_cues * 100.0)), 1)
-                msg = f"正在并发翻译 ({self.completed_batches}/{self.total_batches} 批已完成 · 已耗时 {elapsed_sec}s)..."
+                display_percent = real_percent
+                estimated_percent = est_percent
+                in_flight_desc = f" · {len(running_batches)} 批在途估算中" if running_batches else ""
+                msg = f"正在并发翻译 ({self.completed_batches}/{self.total_batches} 批已完成{in_flight_desc} · 已耗时 {elapsed_sec}s)..."
             else:
-                display_percent = round(self.percent, 1)
+                display_percent = real_percent
+                estimated_percent = real_percent
                 msg = self.message
 
             return {
@@ -1483,9 +1490,12 @@ class Job:
                 "totalCues": self.total_cues,
                 "cachedBatches": self.cached_batches,
                 "percent": display_percent,
+                "estimatedPercent": estimated_percent,
                 "elapsedMs": elapsed,
                 "elapsedSec": elapsed_sec,
                 "inFlightBatches": len(running_batches),
+                "inFlightCues": int(round(in_flight_cues)),
+                "status": self.status,
                 "message": msg
             }
 

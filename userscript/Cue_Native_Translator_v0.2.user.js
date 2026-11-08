@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.3
+// @version      0.3.4
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.3';
+  const VERSION = '0.3.4';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -60,6 +60,8 @@
   let activeVideoId = '';
   let activeKey = '';
   let playbackEpoch = 0;
+  let currentIdentity = { status: 'none', id: null, urlVid: null, playerVid: null, reason: '' };
+  let playbackIdentityStatus = 'none';
   let currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '', displaySub: '' };
   let cues = []; // Global shared cues array for #caption rendering
   let source = '';
@@ -391,15 +393,49 @@
   })[c]);
 
   // ===== Watch Key, Episode Context & Storage =====
-  function detectCurrentVideoId() {
+  function detectVideoIdentity() {
+    let urlVid = null;
     const m = location.pathname.match(/^\/watch\/(\d+)/);
-    if (m && m[1]) return m[1];
+    if (m && m[1]) urlVid = m[1];
+
+    let playerVid = null;
     try {
       const p = getPlayer();
       const mid = p?.getMovieId?.();
-      if (mid && /^\d+$/.test(String(mid))) return String(mid);
+      if (mid != null && /^\d+$/.test(String(mid))) {
+        playerVid = String(mid);
+      }
     } catch {}
+
+    if (!urlVid && !playerVid) {
+      return { status: 'none', id: null, urlVid: null, playerVid: null, reason: '未在播放页' };
+    }
+
+    if (urlVid && playerVid && urlVid !== playerVid) {
+      return { status: 'conflict', id: null, urlVid, playerVid, reason: `播放身份冲突: URL(${urlVid}) ≠ 播放器(${playerVid})` };
+    }
+
+    if (urlVid && playerVid && urlVid === playerVid) {
+      return { status: 'confirmed', id: urlVid, urlVid, playerVid, reason: '' };
+    }
+
+    if (urlVid && !playerVid) {
+      return { status: 'unconfirmed', id: urlVid, urlVid, playerVid: null, reason: '播放器初始化中，待确认' };
+    }
+
+    return { status: 'unconfirmed', id: playerVid, urlVid: null, playerVid, reason: '播放地址识别中，待确认' };
+  }
+
+  function detectCurrentVideoId() {
+    const ident = detectVideoIdentity();
+    if (ident.status === 'confirmed' || ident.status === 'unconfirmed') {
+      return ident.id;
+    }
     return null;
+  }
+
+  function isCurrentVideoConfirmed() {
+    return currentIdentity && currentIdentity.status === 'confirmed';
   }
 
   function getKey() {
@@ -444,9 +480,21 @@
       }
     }
 
-    const vid = activeVideoId || detectCurrentVideoId();
+    const ident = detectVideoIdentity();
+    const vid = ident.id || activeVideoId;
     let displayTitle = showTitle || (vid ? `视频 ID: ${vid}` : '未在播放');
-    let displaySub = epTitle ? epTitle : (vid ? `ID: ${vid}` : '请进入 Netflix 播放页');
+    let displaySub = '';
+
+    if (ident.status === 'conflict') {
+      displayTitle = showTitle ? `${showTitle} (身份冲突)` : '播放身份冲突';
+      displaySub = `${epTitle ? epTitle + ' · ' : ''}ID冲突: URL(${ident.urlVid}) ≠ 播放器(${ident.playerVid}) (已禁止提交/写库)`;
+    } else if (ident.status === 'unconfirmed') {
+      displaySub = `${epTitle ? epTitle + ' · ' : ''}ID: ${vid || '未知'} (识别中/待确认)`;
+    } else if (vid) {
+      displaySub = epTitle ? `${epTitle} · ID: ${vid}` : `ID: ${vid}`;
+    } else {
+      displaySub = epTitle ? `${epTitle} · 请进入 Netflix 播放页` : '请进入 Netflix 播放页';
+    }
 
     return {
       showTitle,
@@ -457,11 +505,11 @@
   }
 
   function syncPlaybackContext(force = false) {
-    const curVid = detectCurrentVideoId();
-    const isWatch = /^\/watch\/\d+/.test(location.pathname);
+    const ident = detectVideoIdentity();
+    currentIdentity = ident;
 
-    if (!curVid || !isWatch) {
-      if (activeVideoId || force) {
+    if (ident.status === 'conflict') {
+      if (activeVideoId !== '' || playbackIdentityStatus !== 'conflict' || force) {
         playbackEpoch++;
         cancelAiJob();
         activeVideoId = '';
@@ -478,19 +526,48 @@
           const cap = shadow.getElementById('caption');
           if (cap) cap.textContent = '';
         }
+        playbackIdentityStatus = 'conflict';
+        currentEpisodeMeta = extractEpisodeMeta();
+        statusMessage = `播放身份冲突: URL(${ident.urlVid}) ≠ 播放器(${ident.playerVid})。已禁止提交、上屏与写库。请点击「重新识别」或核对播放状态。`;
+        refreshUI();
+      }
+      return;
+    }
+
+    if (ident.status === 'none') {
+      if (activeVideoId || playbackIdentityStatus !== 'none' || force) {
+        playbackEpoch++;
+        cancelAiJob();
+        activeVideoId = '';
+        activeKey = '';
+        cues = [];
+        source = '';
+        filename = '';
+        lastText = '';
+        capturedEntries.length = 0;
+        capturedHashes.clear();
+        selectedEntryId = '';
+        episodeVersions = [];
+        if (shadow) {
+          const cap = shadow.getElementById('caption');
+          if (cap) cap.textContent = '';
+        }
+        playbackIdentityStatus = 'none';
         currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
         refreshUI();
       }
       return;
     }
 
-    if (curVid !== activeVideoId) {
+    const curVid = ident.id;
+    if (curVid !== activeVideoId || playbackIdentityStatus !== ident.status) {
       playbackEpoch++;
       const currentEpoch = playbackEpoch;
       cancelAiJob();
 
       activeVideoId = curVid;
       activeKey = curVid;
+      playbackIdentityStatus = ident.status;
       cues = [];
       source = '';
       filename = '';
@@ -505,8 +582,12 @@
       }
 
       currentEpisodeMeta = extractEpisodeMeta();
-      restore(curVid);
-      void fetchEpisodeLibrary(curVid, currentEpoch);
+      if (ident.status === 'confirmed') {
+        restore(curVid);
+        void fetchEpisodeLibrary(curVid, currentEpoch);
+      } else {
+        statusMessage = '播放身份识别中（待确认），已暂停自动提交与写库。';
+      }
       refreshUI();
     } else {
       if (force || !currentEpisodeMeta.showTitle || !currentEpisodeMeta.epTitle) {
@@ -515,7 +596,7 @@
           currentEpisodeMeta = newMeta;
         }
       }
-      if (force) {
+      if (force && ident.status === 'confirmed') {
         void fetchEpisodeLibrary(curVid, playbackEpoch);
       }
       refreshUI();
@@ -523,7 +604,7 @@
   }
 
   function save() {
-    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) return;
+    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId)) || !isCurrentVideoConfirmed()) return;
     try {
       const key = PREFIX + activeVideoId;
       if (!source && !cues.length) {
@@ -882,7 +963,7 @@
     const caption = shadow.getElementById('caption');
     if (!caption) return;
 
-    if (!video || !cues.length) {
+    if (!video || !cues.length || !isCurrentVideoConfirmed()) {
       if (lastText !== '') {
         caption.textContent = '';
         lastText = '';
@@ -1085,14 +1166,47 @@
     return 0;
   }
 
-  function storeCapturedEntry(raw, bytes, sourceLabel, boundVideoId, boundEpoch) {
+  function storeCapturedEntry(raw, bytes, sourceLabel, boundVideoId, boundEpoch, metadata = {}) {
     const vid = boundVideoId || activeVideoId;
     const ep = boundEpoch ?? playbackEpoch;
-    if (!vid || vid !== activeVideoId || ep !== playbackEpoch) return null;
+    if (!vid || vid !== activeVideoId || ep !== playbackEpoch || !isCurrentVideoConfirmed()) return null;
     if (!bytes || !bytes.length || bytes.length > MAX_BYTES) return null;
     const kind = classifySubtitles(bytes);
     if (!kind) return null;
-    const signature = `${vid}-${hashBytes(bytes)}`;
+
+    // Detect language from metadata or content
+    let detectedLang = metadata.lang || '';
+    if (!detectedLang) {
+      if (kind.type === 'TTML / DFXP') {
+        const mLang = kind.text.match(/xml:lang=["']([^"']+)["']/i);
+        if (mLang) detectedLang = mLang[1].trim();
+      } else if (kind.type === 'WebVTT') {
+        const mVtt = kind.text.match(/Language:\s*([a-zA-Z0-9_-]+)/i);
+        if (mVtt) detectedLang = mVtt[1].trim();
+      }
+    }
+    const finalLang = detectedLang || 'unknown';
+
+    // Verify attribution against prefetch and cross-episode contamination
+    let attribution = 'unverified';
+    const rawUrl = String(raw || '');
+
+    // Check if URL carries an explicit videoId of another episode (prefetch check)
+    const urlVidMatch = rawUrl.match(/(?:movieId|video_id|watch)[=\/](\d+)/i);
+    if (urlVidMatch && urlVidMatch[1]) {
+      const urlVid = urlVidMatch[1];
+      if (urlVid !== vid) {
+        console.warn('[Cue] Discarding prefetch/mismatched subtitle URL for another video:', urlVid, 'current:', vid);
+        return null;
+      }
+      attribution = 'verified';
+    }
+
+    if (metadata.verified) {
+      attribution = 'verified';
+    }
+
+    const signature = `${vid}-${finalLang}-${hashBytes(bytes)}`;
     const already = capturedEntries.find((e) => e.signature === signature);
     if (already) return already;
     if (capturedHashes.has(signature)) return null;
@@ -1106,13 +1220,27 @@
       id: `${Date.now()}-${Math.floor(Math.random() * 10000)}`,
       videoId: vid,
       epoch: ep,
-      signature, bytes, type: kind.type, ext: kind.ext, text: kind.text,
+      signature,
+      bytes,
+      type: kind.type,
+      ext: kind.ext,
+      text: kind.text,
       count: countCueMarkers(kind.type, kind.text),
-      source: sourceLabel || 'network', host: safeHost(raw)
+      source: sourceLabel || 'network',
+      host: safeHost(raw),
+      lang: finalLang,
+      trackId: metadata.trackId || '',
+      attribution,
+      url: rawUrl.slice(0, 500)
     };
     capturedEntries.push(entry);
     totalCapturedBytes += bytes.length;
-    if (!selectedEntryId) selectedEntryId = entry.id;
+
+    // Only auto-select verified entries
+    if (attribution === 'verified') {
+      selectedEntryId = entry.id;
+    }
+
     refreshUI();
     return entry;
   }
@@ -1145,50 +1273,88 @@
     }
   }
 
-  function observeFetch(response, requestUrl, sourceLabel = 'fetch') {
+  function observeFetch(response, requestUrl, sourceLabel = 'fetch', boundVid, boundEp) {
     try {
-      const boundVid = activeVideoId;
-      const boundEp = playbackEpoch;
-      if (!boundVid) return;
+      if (!boundVid || boundVid !== activeVideoId || boundEp !== playbackEpoch || !isCurrentVideoConfirmed()) return;
       const raw = response.url || requestUrl;
       const ct = response.headers?.get('content-type') || '';
       const length = response.headers?.get('content-length') || '';
       if (!response.ok || !shouldInspect(raw, ct, length)) return;
       requestMatches++;
       void readLimitedResponse(response).then((bytes) => {
-        if (bytes && boundVid === activeVideoId && boundEp === playbackEpoch) {
+        if (bytes && boundVid === activeVideoId && boundEp === playbackEpoch && isCurrentVideoConfirmed()) {
           storeCapturedEntry(raw, bytes, sourceLabel, boundVid, boundEp);
         }
       }).catch(() => { captureErrors++; });
     } catch { captureErrors++; }
   }
 
+  // SPA Navigation Hooks (intercept route transitions immediately before 100ms interval)
+  try {
+    const origPushState = history.pushState;
+    if (typeof origPushState === 'function') {
+      history.pushState = function (...args) {
+        const ret = Reflect.apply(origPushState, this, args);
+        try { syncPlaybackContext(); } catch {}
+        return ret;
+      };
+    }
+    const origReplaceState = history.replaceState;
+    if (typeof origReplaceState === 'function') {
+      history.replaceState = function (...args) {
+        const ret = Reflect.apply(origReplaceState, this, args);
+        try { syncPlaybackContext(); } catch {}
+        return ret;
+      };
+    }
+    window.addEventListener('popstate', () => { try { syncPlaybackContext(); } catch {} });
+    window.addEventListener('hashchange', () => { try { syncPlaybackContext(); } catch {} });
+  } catch {}
+
   if (typeof originalFetch === 'function') {
     window.fetch = function (...args) {
+      syncPlaybackContext();
       const requestUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+      const boundVid = activeVideoId;
+      const boundEp = playbackEpoch;
+      const boundConfirmed = isCurrentVideoConfirmed();
+
       const outcome = Reflect.apply(originalFetch, this, args);
       return outcome.then((response) => {
-        observeFetch(response, requestUrl);
+        if (boundVid && boundVid === activeVideoId && boundEp === playbackEpoch && boundConfirmed && isCurrentVideoConfirmed()) {
+          observeFetch(response, requestUrl, 'fetch', boundVid, boundEp);
+        }
         return response;
       });
     };
   }
 
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    syncPlaybackContext();
     this.__cueProbeUrl = String(url || '');
-    this.__cueVideoId = activeVideoId;
-    this.__cueEpoch = playbackEpoch;
+    this.__cueOpenVid = activeVideoId;
+    this.__cueOpenEp = playbackEpoch;
+    this.__cueOpenConfirmed = isCurrentVideoConfirmed();
     return Reflect.apply(xhrOpen, this, [method, url, ...rest]);
   };
   XMLHttpRequest.prototype.send = function (...args) {
+    syncPlaybackContext();
     const requestUrl = this.__cueProbeUrl;
-    const boundVid = this.__cueVideoId || activeVideoId;
-    const boundEp = this.__cueEpoch ?? playbackEpoch;
-    if (isNetflixResource(requestUrl) && boundVid) {
+    const sendVid = activeVideoId;
+    const sendEp = playbackEpoch;
+    const sendConfirmed = isCurrentVideoConfirmed();
+
+    const isContextMismatched = !this.__cueOpenVid ||
+      this.__cueOpenVid !== sendVid ||
+      this.__cueOpenEp !== sendEp ||
+      !this.__cueOpenConfirmed ||
+      !sendConfirmed;
+
+    if (isNetflixResource(requestUrl) && !isContextMismatched) {
       this.addEventListener('loadend', () => {
         try {
           if (this.status < 200 || this.status >= 300) return;
-          if (boundVid !== activeVideoId || boundEp !== playbackEpoch) return;
+          if (sendVid !== activeVideoId || sendEp !== playbackEpoch || !isCurrentVideoConfirmed()) return;
           const ct = this.getResponseHeader('content-type') || '';
           const length = this.getResponseHeader('content-length') || '';
           if (!shouldInspect(this.responseURL || requestUrl, ct, length)) return;
@@ -1197,13 +1363,13 @@
           if (type === '' || type === 'text') {
             const text = this.responseText;
             if (text.length > MAX_BYTES) return;
-            storeCapturedEntry(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR', boundVid, boundEp);
+            storeCapturedEntry(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR', sendVid, sendEp);
           } else if (type === 'arraybuffer' && this.response?.byteLength <= MAX_BYTES) {
-            storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR', boundVid, boundEp);
+            storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR', sendVid, sendEp);
           } else if (type === 'blob' && this.response?.size <= MAX_BYTES) {
             void this.response.arrayBuffer().then((buffer) => {
-              if (boundVid === activeVideoId && boundEp === playbackEpoch) {
-                storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR', boundVid, boundEp);
+              if (sendVid === activeVideoId && sendEp === playbackEpoch && isCurrentVideoConfirmed()) {
+                storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR', sendVid, sendEp);
               }
             }).catch(() => { captureErrors++; });
           }
@@ -1276,10 +1442,11 @@
   }
 
   async function captureSelected() {
-    if (!activeVideoId) {
-      statusMessage = '未在播放状态或未检测到剧集 ID，请确认位于 Netflix 播放页。';
+    syncPlaybackContext();
+    if (!activeVideoId || !isCurrentVideoConfirmed()) {
+      statusMessage = currentIdentity?.reason || '未在播放状态或剧集身份存在冲突，请确认位于 Netflix 播放页。';
       refreshUI();
-      return;
+      return null;
     }
     const curVid = activeVideoId;
     const curEp = playbackEpoch;
@@ -1288,7 +1455,7 @@
     if (!track) {
       statusMessage = '播放器尚未提供字幕轨道，请开始播放后重试。';
       refreshUI();
-      return;
+      return null;
     }
     activeTrackId = track.id;
     statusMessage = `正在查找 ${track.label} 字幕地址…`;
@@ -1297,7 +1464,7 @@
     if (!url) {
       statusMessage = `未找到 ${track.label} 字幕网络地址。请在播放器原生菜单中短暂切换至该字幕以激活加载。`;
       refreshUI();
-      return;
+      return null;
     }
     try {
       const fetchFn = typeof originalFetch === 'function' ? originalFetch : fetch;
@@ -1305,24 +1472,33 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await readLimitedResponse(resp);
       if (!bytes) throw new Error('字幕流读取失败');
-      if (curVid !== activeVideoId || curEp !== playbackEpoch) {
+      if (curVid !== activeVideoId || curEp !== playbackEpoch || !isCurrentVideoConfirmed()) {
         console.log('[Cue] Discarding captured track for outdated episode', curVid);
-        return;
+        return null;
       }
-      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`, curVid, curEp);
+      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`, curVid, curEp, {
+        lang: track.lang,
+        trackId: track.id,
+        verified: true
+      });
       if (!item) {
         statusMessage = '地址已找到，但返回内容不是可识别的字幕。';
+        refreshUI();
+        return null;
       } else {
         selectedEntryId = item.id;
-        statusMessage = `成功获取 ${track.label} (${item.type}，共 ${item.count} 条字幕)！`;
+        statusMessage = `成功获取 ${track.label} (${item.type}，共 ${item.count} 条字幕 · 已验证)！`;
+        refreshUI();
+        return item;
       }
     } catch (e) {
       if (curVid === activeVideoId && curEp === playbackEpoch) {
         statusMessage = `字幕获取失败：${e?.message || String(e)}`;
         captureErrors++;
+        refreshUI();
       }
+      return null;
     }
-    refreshUI();
   }
 
   function downloadSourceFile() {
@@ -1451,7 +1627,11 @@
     if (!videoId || !/^\d+$/.test(String(videoId))) {
       videoId = activeVideoId;
     }
-    if (!videoId || !/^\d+$/.test(String(videoId))) return;
+    if (!videoId || !/^\d+$/.test(String(videoId)) || !isCurrentVideoConfirmed()) {
+      episodeVersions = [];
+      refreshUI();
+      return;
+    }
     const epochAtStart = expectedEpoch ?? playbackEpoch;
 
     const endpoint = getApiEndpoint();
@@ -1481,7 +1661,7 @@
       console.warn('[Cue] fetchEpisodeLibrary remote failed, using local mirror:', e);
     }
 
-    if (videoId !== activeVideoId || epochAtStart !== playbackEpoch) {
+    if (videoId !== activeVideoId || epochAtStart !== playbackEpoch || !isCurrentVideoConfirmed()) {
       console.log('[Cue] Discarding library response for outdated episode', videoId);
       return;
     }
@@ -1517,12 +1697,14 @@
     if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) {
       statusMessage = '该版本无可用字幕数据';
       refreshUI();
-      return;
+      return false;
     }
-    if (ver.videoId && String(ver.videoId) !== String(activeVideoId)) {
-      statusMessage = `版本不匹配：所选版本属于剧集 ${ver.videoId}，当前正在播放 ${activeVideoId}`;
+    if (!activeVideoId || (ver.videoId && String(ver.videoId) !== String(activeVideoId)) || !isCurrentVideoConfirmed()) {
+      statusMessage = !isCurrentVideoConfirmed()
+        ? '播放身份未就绪或存在冲突，无法应用版本库字幕。'
+        : `版本不匹配：所选版本属于剧集 ${ver.videoId}，当前正在播放 ${activeVideoId}`;
       refreshUI();
-      return;
+      return false;
     }
     cues = ver.cues.map((c, i) => {
       return {
@@ -1552,6 +1734,12 @@
       return;
     }
 
+    if (!activeVideoId || !isCurrentVideoConfirmed()) {
+      statusMessage = currentIdentity?.reason || '播放身份未就绪或存在冲突，禁止提交。';
+      refreshUI();
+      return;
+    }
+
     const curVid = activeVideoId;
     const curEpoch = playbackEpoch;
 
@@ -1562,7 +1750,7 @@
         statusMessage = '正在自动抓取当前集原生字幕轨道…';
         refreshUI();
         await captureSelected();
-        const refreshed = capturedEntries.filter((e) => e.videoId === curVid && e.epoch === curEpoch);
+        const refreshed = capturedEntries.filter((e) => e.videoId === curVid && e.epoch === curEpoch && e.attribution === 'verified');
         entry = refreshed.find((e) => e.id === selectedEntryId) || refreshed[refreshed.length - 1];
       }
     }
@@ -1571,6 +1759,18 @@
       statusMessage = '当前集尚未捕获到有效原生字幕，请先播放原生字幕数秒或点击「抓取所选轨道」。';
       refreshUI();
       return;
+    }
+
+    if (entry.attribution !== 'verified') {
+      statusMessage = '当前字幕来源待确认（未验证是否归属当前集），正在尝试抓取播放器轨道以验证…';
+      refreshUI();
+      const verifiedItem = await captureSelected();
+      if (!verifiedItem) {
+        statusMessage = '字幕来源归属待确认。请在播放器原生菜单切换语言并播放数秒，再点击「抓取所选轨道」。';
+        refreshUI();
+        return;
+      }
+      entry = verifiedItem;
     }
 
     const rawCues = parseCuesFromRawEntry(entry);
@@ -1660,7 +1860,7 @@
       };
 
       if (jobData.status === 'completed') {
-        applyTranslatedCues(rawCues, jobData.translations || [], curVid);
+        applyTranslatedCues(rawCues, jobData.translations || [], curVid, curEpoch);
         statusMessage = `翻译秒级完成（命中缓存，共 ${jobData.translations?.length || 0} 条）！`;
         refreshUI();
         save();
@@ -1678,10 +1878,18 @@
     }
   }
 
-  function applyTranslatedCues(rawCues, translations, boundVideoId) {
+  function applyTranslatedCues(rawCues, translations, boundVideoId, boundEpoch) {
     if (boundVideoId && String(boundVideoId) !== String(activeVideoId)) {
       console.warn('[Cue] Refusing to apply subtitles from video', boundVideoId, 'to current video', activeVideoId);
-      return;
+      return false;
+    }
+    if (boundEpoch != null && boundEpoch !== playbackEpoch) {
+      console.warn('[Cue] Refusing to apply subtitles from outdated epoch', boundEpoch, 'current epoch', playbackEpoch);
+      return false;
+    }
+    if (!isCurrentVideoConfirmed()) {
+      console.warn('[Cue] Refusing to apply subtitles while video identity is unconfirmed or in conflict');
+      return false;
     }
     const map = {};
     for (const item of translations) {
@@ -1693,6 +1901,7 @@
       origText: cleanSubtitleText(c.origText || c.text)
     }));
     translatedResult = { translations, videoId: boundVideoId || activeVideoId };
+    return true;
   }
 
   function startPollingJob(jobId, rawCues, expectedVideoId, expectedEpoch) {
@@ -1728,7 +1937,7 @@
           pollIntervalTimer = null;
           activeJobId = null;
           currentJobStatus = null;
-          applyTranslatedCues(rawCues, data.translations || [], vidAtStart);
+          applyTranslatedCues(rawCues, data.translations || [], vidAtStart, epochAtStart);
           statusMessage = `翻译完成！已自动更新当前屏幕字幕（共 ${data.translations?.length || 0} 条）。`;
           refreshUI();
           save();
@@ -1750,7 +1959,7 @@
           refreshUI();
         } else {
           if (Array.isArray(data.translations) && data.translations.length > 0) {
-            applyTranslatedCues(rawCues, data.translations, vidAtStart);
+            applyTranslatedCues(rawCues, data.translations, vidAtStart, epochAtStart);
             update();
           }
           statusMessage = data.progress?.message || '正在后台并发翻译中...';
@@ -2751,15 +2960,15 @@
     const epTitleEl = $('ai-ep-title');
     const epSubEl = $('ai-ep-sub');
     if (epTitleEl && epSubEl) {
-      if (!activeVideoId) {
-        epTitleEl.textContent = '未识别到当前播放剧集';
+      const meta = currentEpisodeMeta || extractEpisodeMeta();
+      epTitleEl.textContent = meta.displayTitle;
+      epSubEl.textContent = meta.displaySub;
+      if (currentIdentity && currentIdentity.status === 'conflict') {
+        epTitleEl.style.color = '#ff6b6b';
+      } else if (!activeVideoId || !isCurrentVideoConfirmed()) {
         epTitleEl.style.color = 'var(--cue-muted)';
-        epSubEl.textContent = '请在 Netflix 播放页使用或点击右侧「重新识别」';
       } else {
-        const meta = currentEpisodeMeta || extractEpisodeMeta();
-        epTitleEl.textContent = meta.displayTitle || `视频 ID: ${activeVideoId}`;
         epTitleEl.style.color = '#fff';
-        epSubEl.textContent = meta.epTitle ? `${meta.epTitle} · ID: ${activeVideoId}` : `视频 ID: ${activeVideoId}`;
       }
     }
 
@@ -2767,13 +2976,16 @@
     const btnStartAi = $('btn-start-ai');
     if (btnStartAi) {
       const span = btnStartAi.querySelector('span');
-      if (!activeVideoId) {
+      if (!activeVideoId || !isCurrentVideoConfirmed()) {
         btnStartAi.disabled = true;
         btnStartAi.style.opacity = '0.5';
         btnStartAi.style.cursor = 'not-allowed';
-        btnStartAi.title = '未识别到当前播放剧集，请在播放时点击「重新识别」';
-        if (span) span.textContent = '等待识别播放剧集...';
-        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>等待识别播放剧集...</span>`;
+        const reason = currentIdentity?.status === 'conflict'
+          ? '播放身份冲突，已禁止提交'
+          : (currentIdentity?.reason || '等待识别播放剧集...');
+        btnStartAi.title = reason;
+        if (span) span.textContent = reason;
+        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>${reason}</span>`;
       } else {
         btnStartAi.disabled = false;
         btnStartAi.style.opacity = '';
@@ -2819,12 +3031,17 @@
       const activeEntries = capturedEntries.filter((e) => e.videoId === activeVideoId && e.epoch === playbackEpoch);
       if (activeEntries.length) {
         if (!selectedEntryId || !activeEntries.some((e) => e.id === selectedEntryId)) {
-          selectedEntryId = activeEntries[activeEntries.length - 1].id;
+          const lastVerified = [...activeEntries].reverse().find((e) => e.attribution === 'verified');
+          selectedEntryId = lastVerified ? lastVerified.id : activeEntries[activeEntries.length - 1].id;
         }
-        entrySel.innerHTML = activeEntries.map((e, idx) =>
-          `<option value="${h(e.id)}" ${e.id === selectedEntryId ? 'selected' : ''}>#${idx + 1} · ${h(e.source || 'fetch')} · ${e.count || 0} 条 · ${h(e.type || 'TTML')}</option>`
-        ).join('');
+        entrySel.innerHTML = activeEntries.map((e, idx) => {
+          const isSel = e.id === selectedEntryId;
+          const attrLabel = e.attribution === 'verified' ? '已验证' : '待确认归属';
+          const langLabel = e.lang && e.lang !== 'unknown' ? ` · ${e.lang}` : '';
+          return `<option value="${h(e.id)}" ${isSel ? 'selected' : ''}>#${idx + 1} · ${h(e.source || 'fetch')}${langLabel} · ${e.count || 0} 条 · [${attrLabel}]</option>`;
+        }).join('');
       } else {
+        selectedEntryId = '';
         entrySel.innerHTML = '<option value="">尚未捕获当前集字幕 (请播放或点击上方「抓取」)</option>';
       }
     }
@@ -2845,24 +3062,37 @@
       if (filename) {
         $('aiFileName').textContent = filename;
       } else if (curEntry) {
-        $('aiFileName').textContent = `已选源: #${activeEntries.indexOf(curEntry) + 1} (${curEntry.source || 'fetch'}, ${curEntry.count} 条)`;
+        const attrLabel = curEntry.attribution === 'verified' ? '已验证' : '待确认归属';
+        const langLabel = curEntry.lang && curEntry.lang !== 'unknown' ? ` ${curEntry.lang}` : '';
+        $('aiFileName').textContent = `已选源: #${activeEntries.indexOf(curEntry) + 1} (${curEntry.source || 'fetch'}${langLabel}, ${curEntry.count} 条, ${attrLabel})`;
       } else {
-        $('aiFileName').textContent = activeVideoId ? '播放影片或抓取轨道以捕获原生字幕' : '未在播放，请打开 Netflix 播放页';
+        $('aiFileName').textContent = activeVideoId ? (activeEntries.length ? '请在上方下拉框选择字幕源' : '播放影片或抓取轨道以捕获原生字幕') : '未在播放，请打开 Netflix 播放页';
       }
       $('aiFileName').title = $('aiFileName').textContent;
     }
 
     // Progress box
     const progBox = $('ai-progress-box');
-    if (activeJobId && currentJobStatus && currentJobStatus.percent < 100) {
+    if (activeJobId && currentJobStatus && currentJobStatus.status !== 'completed' && currentJobStatus.percent < 100) {
       progBox.hidden = false;
-      const pct = Math.min(100, Math.max(0, currentJobStatus.percent || 0));
-      const visualPct = Math.min(100, Math.max(4, pct));
+      const realPct = currentJobStatus.totalCues > 0
+        ? Math.min(99.0, Math.max(0, (currentJobStatus.completedCues / currentJobStatus.totalCues) * 100))
+        : (currentJobStatus.percent || 0);
+      const estPct = currentJobStatus.estimatedPercent || realPct;
+      const visualPct = Math.min(100, Math.max(4, estPct));
       $('ai-progress-bar').style.width = `${visualPct}%`;
-      $('ai-progress-text').textContent = `${pct.toFixed(1)}% (${currentJobStatus.completedCues || 0}/${currentJobStatus.totalCues || 0})`;
+
+      const estNote = (currentJobStatus.inFlightBatches > 0 && estPct > realPct)
+        ? ` (估算 ~${estPct.toFixed(1)}%)`
+        : '';
+      $('ai-progress-text').textContent = `已完成 ${realPct.toFixed(1)}% (${currentJobStatus.completedCues || 0}/${currentJobStatus.totalCues || 0})${estNote}`;
+
       const elapsedSec = currentJobStatus.elapsedSec ?? Math.floor((currentJobStatus.elapsedMs || 0) / 1000);
       if ($('ai-progress-label')) {
-        $('ai-progress-label').textContent = `翻译中 · ${elapsedSec}s`;
+        const batchHint = currentJobStatus.inFlightBatches > 0
+          ? `翻译中 (${currentJobStatus.inFlightBatches} 批在途估算) · ${elapsedSec}s`
+          : `翻译中 · ${elapsedSec}s`;
+        $('ai-progress-label').textContent = batchHint;
       }
     } else {
       progBox.hidden = true;
@@ -3134,8 +3364,8 @@
   // AI Mode Start Button
   $('btn-start-ai').onclick = () => {
     recordActivity();
-    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) {
-      statusMessage = '未识别到当前播放剧集，请在 Netflix 播放页使用。';
+    if (!activeVideoId || !isCurrentVideoConfirmed()) {
+      statusMessage = currentIdentity?.reason || '未识别到当前播放剧集或存在冲突，请在 Netflix 播放页使用。';
       refreshUI();
       return;
     }
@@ -3332,6 +3562,35 @@
   refreshUI();
   update();
   updateControls();
+
+  // Expose test inspection hooks for real headless test verification
+  if (typeof window !== 'undefined') {
+    window.__cueTestContext = {
+      VERSION,
+      getId: () => ID,
+      getActiveVideoId: () => activeVideoId,
+      getPlaybackEpoch: () => playbackEpoch,
+      getCapturedEntries: () => capturedEntries,
+      getSelectedEntryId: () => selectedEntryId,
+      setSelectedEntryId: (id) => { selectedEntryId = id; },
+      getCurrentIdentity: () => currentIdentity,
+      getCues: () => cues,
+      setCues: (c) => { cues = c; },
+      getEpisodeVersions: () => episodeVersions,
+      detectVideoIdentity,
+      detectCurrentVideoId,
+      isCurrentVideoConfirmed,
+      syncPlaybackContext,
+      storeCapturedEntry,
+      applyTranslatedCues,
+      fetchEpisodeLibrary,
+      cancelAiJob,
+      captureSelected,
+      extractEpisodeMeta,
+      save,
+      restore
+    };
+  }
 
   console.log(`[Cue] Unified Subtitle Translator v${VERSION} loaded`);
 })();
