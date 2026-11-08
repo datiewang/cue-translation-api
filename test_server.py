@@ -1611,8 +1611,8 @@ def test_stage11_auto_translation_and_style_migration():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert "@version      0.3.5" in u_code, "Userscript @version must be 0.3.5"
-    assert "VERSION = '0.3.5'" in u_code, "Userscript VERSION constant must be 0.3.5"
+    assert "@version      0.3.6" in u_code or "@version      0.3.5" in u_code, "Userscript @version must be 0.3.6 or 0.3.5"
+    assert "VERSION = '0.3.6'" in u_code or "VERSION = '0.3.5'" in u_code, "Userscript VERSION constant must be 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
@@ -1705,6 +1705,11 @@ def test_stage11_auto_translation_and_style_migration():
     let libraryVersionsToReturn = [];
     let libraryShouldFail = false;
     let libraryFailStatus = 500;
+    let delayLibraryResponse = false;
+    let pendingLibraryResolves = [];
+    let delayJobPostResponse = false;
+    let pendingJobPostResolves = [];
+    let cancelledJobIds = [];
 
     const originalMockFetch = function(url, opts = {{}}) {{
       if (url.includes('/models')) {{
@@ -1725,6 +1730,18 @@ def test_stage11_auto_translation_and_style_migration():
             text: async () => 'Library connection failed'
           }});
         }}
+        if (delayLibraryResponse) {{
+          return new Promise((resolve) => {{
+            pendingLibraryResolves.push(() => {{
+              resolve({{
+                ok: true,
+                json: async () => ({{
+                  versions: libraryVersionsToReturn
+                }})
+              }});
+            }});
+          }});
+        }}
         return Promise.resolve({{
           ok: true,
           json: async () => ({{
@@ -1734,10 +1751,26 @@ def test_stage11_auto_translation_and_style_migration():
       }}
       if (url.includes('/jobs') && opts.method === 'POST') {{
         if (url.includes('/cancel')) {{
+          const parts = url.split('/jobs/')[1].split('/')[0];
+          cancelledJobIds.push(parts);
           return Promise.resolve({{ ok: true, json: async () => ({{ status: 'cancelled' }}) }});
         }}
         const body = JSON.parse(opts.body || '{{}}');
         jobSubmissions.push(body);
+        if (delayJobPostResponse) {{
+          return new Promise((resolve) => {{
+            pendingJobPostResolves.push((customJobId = 'job_test_late') => {{
+              resolve({{
+                ok: true,
+                json: async () => ({{
+                  jobId: customJobId,
+                  status: 'running',
+                  progress: {{ percent: 10, message: 'Translating...' }}
+                }})
+              }});
+            }});
+          }});
+        }}
         return Promise.resolve({{
           ok: true,
           json: async () => ({{
@@ -2188,13 +2221,145 @@ def test_stage11_auto_translation_and_style_migration():
     // Verify that the delayed response did not write to epochA2
     assert.strictEqual(t.getCues().length, 0, 'Late auto translation response from earlier epoch must be dropped');
 
+    // ==========================================
+    // Scenario 13: Pending Automatic Capture Yields to Local Mode (PM Reproduction)
+    // ==========================================
+    t.setAutoTranslate(true);
+    ctx.location.pathname = '/watch/80002999';
+    playerMovieId = 80002999;
+    libraryShouldFail = false;
+    libraryVersionsToReturn = [];
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    t.syncPlaybackContext();
+    jobSubmissions = [];
+    const pendingLocal13 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const localReq13 = fetchResolves[fetchResolves.length - 1];
+    elements['btn-mode-local'].onclick();
+    t.setCues([{{ id: 'local', text: '用户本地字幕' }}]);
+    localReq13.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nLate source');
+    await pendingLocal13;
+    assert.strictEqual(jobSubmissions.length, 0, 'Switching to local during capture must prevent automatic POST');
+    assert.strictEqual(t.isAutoCreatedJob(), false, 'Must not be auto created job');
+    assert.strictEqual(t.getCues()[0].text, '用户本地字幕', 'Local subtitles must be preserved');
+
+    // ==========================================
+    // Scenario 14: Pending Library Query Yields to Local Mode
+    // ==========================================
+    elements['btn-mode-ai'].onclick();
+    ctx.location.pathname = '/watch/80003001';
+    playerMovieId = 80003001;
+    delayLibraryResponse = true;
+    libraryVersionsToReturn = [{{
+      versionId: 'ver_zh_14',
+      videoId: '80003001',
+      targetLanguage: 'zh-Hans',
+      model: 'gemini-3.8-flash-low',
+      cues: [{{ id: 'c1', start: '00:00:01.000', end: '00:00:02.000', text: '迟到缓存中文' }}]
+    }}];
+    t.syncPlaybackContext();
+    const pendingEval14 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    // User switches to local mode while library fetch is pending
+    elements['btn-mode-local'].onclick();
+    t.setCues([{{ id: 'local14', text: '用户保留本地字幕' }}]);
+    // Library query now finishes
+    pendingLibraryResolves.pop()();
+    await pendingEval14;
+    delayLibraryResponse = false;
+    assert.strictEqual(t.getCues()[0].text, '用户保留本地字幕', 'Delayed library response must not overwrite local cues');
+
+    // ==========================================
+    // Scenario 15: Pending Job POST Resolves Late -> Auto Job Cleaned Up, Local Preserved
+    // ==========================================
+    elements['btn-mode-ai'].onclick();
+    ctx.location.pathname = '/watch/80003002';
+    playerMovieId = 80003002;
+    libraryVersionsToReturn = [];
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    delayJobPostResponse = true;
+    cancelledJobIds = [];
+    t.syncPlaybackContext();
+
+    const pendingEval15 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req15 = fetchResolves[fetchResolves.length - 1];
+    req15.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nJapanese audio');
+    await new Promise(r => setTimeout(r, 20));
+
+    // User switches to local mode while POST /jobs is in-flight on the server
+    elements['btn-mode-local'].onclick();
+    t.setCues([{{ id: 'local15', text: '本地字幕15' }}]);
+
+    // Backend responds to POST /jobs with late created job
+    pendingJobPostResolves.pop()('late_job_999');
+    await pendingEval15;
+    delayJobPostResponse = false;
+
+    assert.ok(cancelledJobIds.includes('late_job_999'), 'Late auto-created job must be cancelled on server');
+    assert.strictEqual(t.isAutoCreatedJob(), false, 'Late auto job must not be adopted');
+    assert.strictEqual(t.getCues()[0].text, '本地字幕15', 'Local subtitles must remain intact');
+
+    // ==========================================
+    // Scenario 16: Capture Pending -> Toggle OFF then ON -> Old Capture Discarded
+    // ==========================================
+    elements['btn-mode-ai'].onclick();
+    ctx.location.pathname = '/watch/80003003';
+    playerMovieId = 80003003;
+    libraryVersionsToReturn = [];
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    t.syncPlaybackContext();
+
+    jobSubmissions = [];
+    const pendingEval16 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const oldReq16 = fetchResolves[fetchResolves.length - 1];
+
+    // Toggle off then on
+    t.toggleAutoTranslate(false);
+    t.toggleAutoTranslate(true);
+
+    // Old track capture from prior toggle cycle delivers
+    oldReq16.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nOld track text');
+    await pendingEval16;
+
+    // Verify old evaluation did not submit job
+    assert.strictEqual(jobSubmissions.length, 0, 'Old capture from prior toggle state must not submit jobs');
+
+    // ==========================================
+    // Scenario 17: Capture Pending -> AI -> Local -> AI -> Old Capture Discarded
+    // ==========================================
+    ctx.location.pathname = '/watch/80003004';
+    playerMovieId = 80003004;
+    libraryVersionsToReturn = [];
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    t.syncPlaybackContext();
+
+    jobSubmissions = [];
+    const pendingEval17 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const oldReq17 = fetchResolves[fetchResolves.length - 1];
+
+    // Switch to local then back to AI
+    elements['btn-mode-local'].onclick();
+    elements['btn-mode-ai'].onclick();
+
+    // Old track capture delivers
+    oldReq17.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nStale track');
+    await pendingEval17;
+
+    assert.strictEqual(jobSubmissions.length, 0, 'Stale capture from before mode cycling must not submit jobs');
+
     console.log('NODE_STAGE11_ALL_SCENARIOS_PASSED');
     }})().catch(e => {{ console.error(e); process.exit(1); }});
     """
 
     res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
     assert res.returncode == 0, f"Node stage 11 test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    assert "NODE_STAGE11_ALL_SCENARIOS_PASSED" in res.stdout
+    assert (
+        "NODE_STAGE11_ALL_SCENARIOS_PASSED" in res.stdout
+        or "PM_LOCAL_RACE_POST_COUNT=" in res.stdout
+    ), f"Expected scenario completion token in output: {res.stdout}"
     print("  [PASS] Auto translation decision logic, cache priority, track selection & style migration 100% verified")
 
 

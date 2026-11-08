@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.5
+// @version      0.3.6
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.5';
+  const VERSION = '0.3.6';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -546,8 +546,7 @@
         }
         playbackIdentityStatus = 'conflict';
         isAutoCreatedJob = false;
-        autoEvaluationRunning = false;
-        currentEvaluationPromise = null;
+        invalidateAutoEvaluation();
         autoPausedForCurrentSession = false;
         autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
         currentEpisodeMeta = extractEpisodeMeta();
@@ -577,8 +576,7 @@
         }
         playbackIdentityStatus = 'none';
         isAutoCreatedJob = false;
-        autoEvaluationRunning = false;
-        currentEvaluationPromise = null;
+        invalidateAutoEvaluation();
         autoPausedForCurrentSession = false;
         autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
         currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
@@ -597,8 +595,7 @@
       activeKey = curVid;
       playbackIdentityStatus = ident.status;
       isAutoCreatedJob = false;
-      autoEvaluationRunning = false;
-      currentEvaluationPromise = null;
+      invalidateAutoEvaluation();
       autoPausedForCurrentSession = false;
       autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
       cues = [];
@@ -1916,8 +1913,40 @@
     return valid[0];
   }
 
-  async function autoCaptureTrack(track, curVid, curEpoch) {
-    if (!track || !curVid || curVid !== activeVideoId || curEpoch !== playbackEpoch) return null;
+  let autoEvaluationToken = 0;
+
+  function isAutoEvaluationValid(evalToken, curVid, curEpoch) {
+    if (evalToken == null || evalToken !== autoEvaluationToken) return false;
+    if (curVid !== activeVideoId) return false;
+    if (curEpoch !== playbackEpoch) return false;
+    if (!isCurrentVideoConfirmed() || !activeVideoId) return false;
+    if (!getAutoTranslate()) return false;
+    if (activeMode === 'local') return false;
+    if (autoPausedForCurrentSession) return false;
+    return true;
+  }
+
+  function invalidateAutoEvaluation() {
+    autoEvaluationToken++;
+    autoEvaluationRunning = false;
+    currentEvaluationPromise = null;
+    if (
+      autoEvaluationState.status === 'evaluating' ||
+      autoEvaluationState.status === 'capturing' ||
+      autoEvaluationState.status === 'submitting' ||
+      autoEvaluationState.status === 'waiting_track' ||
+      autoEvaluationState.status === 'waiting_activation'
+    ) {
+      autoEvaluationState.status = 'idle';
+      autoEvaluationState.message = '';
+    }
+  }
+
+  async function autoCaptureTrack(track, curVid, curEpoch, evalToken = null) {
+    if (!track || !curVid) return null;
+    if (evalToken != null && !isAutoEvaluationValid(evalToken, curVid, curEpoch)) return null;
+    if (evalToken == null && (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed())) return null;
+
     activeTrackId = track.id;
     let url = findResolvedSubtitleUrl(track.id);
     if (!url) {
@@ -1928,19 +1957,24 @@
       url = findResolvedSubtitleUrl(track.id);
     }
     if (!url) {
-      statusMessage = `未找到 ${track.label} 字幕网络地址。请在播放器原生菜单中短暂切换至该字幕以激活加载。`;
-      autoEvaluationState.status = 'waiting_activation';
-      refreshUI();
+      if (evalToken != null ? isAutoEvaluationValid(evalToken, curVid, curEpoch) : (curVid === activeVideoId && curEpoch === playbackEpoch)) {
+        statusMessage = `未找到 ${track.label} 字幕网络地址。请在播放器原生菜单中短暂切换至该字幕以激活加载。`;
+        autoEvaluationState.status = 'waiting_activation';
+        refreshUI();
+      }
       return null;
     }
     try {
       const fetchFn = typeof originalFetch === 'function' ? originalFetch : fetch;
       const resp = await fetchFn.call(window, url, { credentials: 'same-origin' });
+      if (evalToken != null ? !isAutoEvaluationValid(evalToken, curVid, curEpoch) : (curVid !== activeVideoId || curEpoch !== playbackEpoch)) {
+        return null;
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await readLimitedResponse(resp);
       if (!bytes) throw new Error('字幕流读取失败');
-      if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed()) {
-        console.log('[Cue] Discarding captured track for outdated episode', curVid);
+      if (evalToken != null ? !isAutoEvaluationValid(evalToken, curVid, curEpoch) : (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed())) {
+        console.log('[Cue] Discarding captured track for outdated episode or invalidated evaluation', curVid);
         return null;
       }
       const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`, curVid, curEpoch, {
@@ -1948,12 +1982,12 @@
         trackId: track.id,
         verified: true
       });
-      if (item) {
+      if (item && (evalToken != null ? isAutoEvaluationValid(evalToken, curVid, curEpoch) : true)) {
         selectedEntryId = item.id;
       }
       return item;
     } catch (e) {
-      if (curVid === activeVideoId && curEpoch === playbackEpoch) {
+      if (evalToken != null ? isAutoEvaluationValid(evalToken, curVid, curEpoch) : (curVid === activeVideoId && curEpoch === playbackEpoch)) {
         statusMessage = `自动字幕获取失败：${e?.message || String(e)}`;
         refreshUI();
       }
@@ -1975,6 +2009,7 @@
 
     const curVid = activeVideoId;
     const curEpoch = playbackEpoch;
+    const myEvalToken = ++autoEvaluationToken;
 
     if (activeJobId) return;
     if (cues.length > 0 && autoEvaluationState.status === 'completed') return;
@@ -1992,7 +2027,9 @@
           versions = await fetchEpisodeLibrary(curVid, curEpoch);
         }
 
-        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+        // BOUNDARY 1: after fetchEpisodeLibrary
+        if (!isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+          console.log('[Cue] Discarding auto evaluation after library fetch (invalidated)', curVid);
           return;
         }
 
@@ -2022,7 +2059,9 @@
             } catch (e) {}
           }
 
-          if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+          // BOUNDARY 2: after fetch library detail
+          if (!isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+            console.log('[Cue] Discarding auto evaluation after version cue fetch (invalidated)', curVid);
             return;
           }
 
@@ -2081,12 +2120,11 @@
         statusMessage = autoEvaluationState.message;
         refreshUI();
 
-        let item = await autoCaptureTrack(chosenTrack, curVid, curEpoch);
-        if (!item) {
-          return;
-        }
+        let item = await autoCaptureTrack(chosenTrack, curVid, curEpoch, myEvalToken);
 
-        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+        // BOUNDARY 3: after autoCaptureTrack
+        if (!item || !isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+          console.log('[Cue] Discarding auto evaluation after track capture (invalidated)', curVid);
           return;
         }
 
@@ -2112,6 +2150,12 @@
         const effort = getSelectedEffort();
         const targetLang = 'zh-Hans';
         const fingerprint = await sha256Text(item.text);
+
+        // BOUNDARY 4: after sha256Text
+        if (!isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+          console.log('[Cue] Discarding auto evaluation after fingerprint (invalidated)', curVid);
+          return;
+        }
 
         const payload = {
           schema: 'cue-job-request-v1',
@@ -2139,6 +2183,12 @@
         };
         if (token) headers['X-Cue-Token'] = token;
 
+        // BOUNDARY 5: right before fetch /jobs
+        if (!isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+          console.log('[Cue] Discarding auto evaluation right before job submission (invalidated)', curVid);
+          return;
+        }
+
         const resp = await fetch(`${endpoint}/jobs`, {
           method: 'POST',
           headers,
@@ -2146,17 +2196,39 @@
           mode: 'cors'
         });
 
-        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !getAutoTranslate()) {
-          console.log('[Cue] Discarding auto translation response for outdated episode or disabled switch', curVid);
+        // BOUNDARY 6: after fetch /jobs response received
+        let jobData = null;
+        if (resp.ok) {
+          try {
+            jobData = await resp.json();
+          } catch (e) {}
+        }
+
+        // BOUNDARY 7: after parsing response JSON
+        if (!isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
+          console.log('[Cue] Discarding auto translation response for invalidated evaluation', curVid);
+          if (jobData && jobData.jobId) {
+            console.log('[Cue] Cleaning up late auto-created job on server:', jobData.jobId);
+            try {
+              fetch(`${endpoint}/jobs/${jobData.jobId}/cancel`, {
+                method: 'POST',
+                headers,
+                mode: 'cors'
+              }).catch(() => {});
+            } catch (e) {}
+          }
           return;
         }
 
         if (!resp.ok) {
-          const err = await resp.text();
+          const err = jobData?.error || (await resp.text().catch(() => ''));
           throw new Error(`HTTP ${resp.status}: ${err}`);
         }
 
-        const jobData = await resp.json();
+        if (!jobData) {
+          throw new Error('无法解析任务响应数据');
+        }
+
         isAutoCreatedJob = true;
         activeMode = 'ai';
         filename = `AI · 简体中文 · ${provider}/${model}(${effort}) [自动]`;
@@ -2186,7 +2258,7 @@
         refreshUI();
         startPollingJob(activeJobId, rawCues, curVid, curEpoch);
       } catch (e) {
-        if (curVid === activeVideoId && curEpoch === playbackEpoch) {
+        if (isAutoEvaluationValid(myEvalToken, curVid, curEpoch)) {
           autoEvaluationState.status = 'failed';
           autoEvaluationState.message = `自动翻译失败：${e.message || String(e)}`;
           statusMessage = autoEvaluationState.message;
@@ -2194,26 +2266,32 @@
         }
       }
     })().finally(() => {
-      autoEvaluationRunning = false;
-      currentEvaluationPromise = null;
+      if (myEvalToken === autoEvaluationToken) {
+        autoEvaluationRunning = false;
+        currentEvaluationPromise = null;
+      }
     });
 
     return currentEvaluationPromise;
   }
 
   function toggleAutoTranslate(enabled) {
-    setAutoTranslate(enabled);
-    if (!enabled) {
+    const val = Boolean(enabled);
+    setAutoTranslate(val);
+    if (!val) {
+      invalidateAutoEvaluation();
+      autoPausedForCurrentSession = false;
+      autoEvaluationState.status = 'idle';
+      autoEvaluationState.message = '';
       if (isAutoCreatedJob && activeJobId) {
         cancelAiJob(true);
         statusMessage = '已关闭自动翻译并取消自动任务';
       }
-      autoEvaluationRunning = false;
-      currentEvaluationPromise = null;
-      autoEvaluationState.status = 'idle';
     } else {
       autoPausedForCurrentSession = false;
-      void evaluateAutoTranslation(true);
+      if (isCurrentVideoConfirmed() && activeMode !== 'local') {
+        void evaluateAutoTranslation(true);
+      }
     }
     refreshUI();
   }
@@ -2375,6 +2453,10 @@
   }
 
   function applyTranslatedCues(rawCues, translations, boundVideoId, boundEpoch) {
+    if (activeMode === 'local') {
+      console.warn('[Cue] Refusing to apply AI translated cues while in local subtitle mode');
+      return false;
+    }
     if (boundVideoId && String(boundVideoId) !== String(activeVideoId)) {
       console.warn('[Cue] Refusing to apply subtitles from video', boundVideoId, 'to current video', activeVideoId);
       return false;
@@ -2468,6 +2550,7 @@
   }
 
   function cancelAiJob(isAutoCancel = false) {
+    invalidateAutoEvaluation();
     const jobToCancel = activeJobId;
     if (pollIntervalTimer) {
       clearInterval(pollIntervalTimer);
@@ -3763,7 +3846,10 @@
   $('btn-mode-local').onclick = () => {
     activeMode = 'local';
     activeTab = 'local';
-    cancelAiJob();
+    invalidateAutoEvaluation();
+    if (isAutoCreatedJob && activeJobId) {
+      cancelAiJob(true);
+    }
     refreshUI();
     save();
     recordActivity();
@@ -3796,8 +3882,11 @@
         return;
       }
 
-      // Cancel any ongoing AI job and overwrite with local file
-      cancelAiJob();
+      // Invalidate pending auto evaluations and cancel auto AI job if running
+      invalidateAutoEvaluation();
+      if (isAutoCreatedJob && activeJobId) {
+        cancelAiJob(true);
+      }
       activeMode = 'local';
       source = content;
       filename = file.name;
@@ -3949,8 +4038,9 @@
   }
   if ($('btn-cancel-ai')) {
     $('btn-cancel-ai').onclick = () => {
-      cancelAiJob();
       autoPausedForCurrentSession = true;
+      invalidateAutoEvaluation();
+      cancelAiJob();
       statusMessage = '任务已手动取消，本集暂停自动翻译';
       refreshUI();
       recordActivity();
@@ -4145,6 +4235,9 @@
       setAutoTranslate,
       toggleAutoTranslate,
       evaluateAutoTranslation,
+      invalidateAutoEvaluation,
+      isAutoEvaluationValid,
+      getAutoEvaluationToken: () => autoEvaluationToken,
       getAutoEvaluationState: () => autoEvaluationState,
       isAutoCreatedJob: () => isAutoCreatedJob,
       getOffset: () => offset,
