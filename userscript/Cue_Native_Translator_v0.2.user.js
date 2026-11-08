@@ -1433,8 +1433,8 @@
       model,
       effort,
       overwrite: Boolean(matchingVer),
-      batchSize: 180,
-      concurrency: 2,
+      batchSize: 80,
+      concurrency: 3,
       cues: rawCues.map(({ id, startSec, endSec, text }) => ({
         id,
         start: formatTimeVtt(startSec),
@@ -1466,10 +1466,11 @@
       activeJobId = jobData.jobId;
       currentJobStatus = jobData.progress || {
         completedBatches: 0,
-        totalBatches: Math.ceil(rawCues.length / 180),
+        totalBatches: Math.ceil(rawCues.length / 80),
         completedCues: 0,
         totalCues: rawCues.length,
         percent: 0,
+        elapsedSec: 0,
         message: '任务已创建'
       };
 
@@ -1512,7 +1513,7 @@
       try {
         const headers = { 'X-Requested-With': 'CueNativeTranslator' };
         if (token) headers['X-Cue-Token'] = token;
-        const resp = await fetch(`${endpoint}/jobs/${jobId}`, { headers, mode: 'cors' });
+        const resp = await fetch(`${endpoint}/jobs/${jobId}?include_partial=1`, { headers, mode: 'cors' });
         if (!resp.ok) return;
 
         const data = await resp.json();
@@ -1544,13 +1545,17 @@
           statusMessage = `翻译失败: ${data.error || '未知错误'}`;
           refreshUI();
         } else {
+          if (Array.isArray(data.translations) && data.translations.length > 0) {
+            applyTranslatedCues(rawCues, data.translations);
+            update();
+          }
           statusMessage = data.progress?.message || '正在后台并发翻译中...';
           refreshUI();
         }
       } catch (e) {
         console.warn('[Cue] Poll error:', e);
       }
-    }, 1500);
+    }, 1000);
   }
 
   function cancelAiJob() {
@@ -2081,11 +2086,28 @@
         margin: 5px 0 2px;
       }
 
+      @keyframes cue-progress-stripes {
+        0% { background-position: 0 0; }
+        100% { background-position: 24px 0; }
+      }
+
       .progress-bar {
         height: 100%;
         width: 0%;
         background: linear-gradient(90deg, #e50914, #ff5252);
-        transition: width .3s ease;
+        background-image: linear-gradient(
+          45deg,
+          rgba(255, 255, 255, 0.22) 25%,
+          transparent 25%,
+          transparent 50%,
+          rgba(255, 255, 255, 0.22) 50%,
+          rgba(255, 255, 255, 0.22) 75%,
+          transparent 75%,
+          transparent
+        );
+        background-size: 24px 24px;
+        animation: cue-progress-stripes 0.8s linear infinite;
+        transition: width .35s ease;
       }
 
       #status {
@@ -2221,7 +2243,7 @@
 
         <div id="ai-progress-box" class="progress-box" hidden>
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <small style="font-size:10.5px"><b>翻译中...</b></small>
+            <small id="ai-progress-label" style="font-size:10.5px"><b>翻译中...</b></small>
             <div style="display:flex;align-items:center;gap:6px;">
               <small id="ai-progress-text" style="font-size:10.5px">0%</small>
               <button id="btn-cancel-ai" class="step-button" style="min-height:20px;padding:1px 6px;font-size:10px;color:#ff626b;" title="中止进行中的任务">取消</button>
@@ -2453,7 +2475,8 @@
 
     // Toggle button label
     if (activeJobId && currentJobStatus && currentJobStatus.percent < 100) {
-      $('toggle-label').textContent = `Cue · ${currentJobStatus.percent.toFixed(0)}%`;
+      const pct = Math.min(100, Math.max(0, currentJobStatus.percent || 0));
+      $('toggle-label').textContent = `Cue · ${pct.toFixed(0)}%`;
     } else if (cues.length > 0) {
       $('toggle-label').textContent = activeMode === 'ai' ? 'Cue · AI' : 'Cue · 本地';
     } else {
@@ -2578,8 +2601,13 @@
     if (activeJobId && currentJobStatus && currentJobStatus.percent < 100) {
       progBox.hidden = false;
       const pct = Math.min(100, Math.max(0, currentJobStatus.percent || 0));
-      $('ai-progress-bar').style.width = `${pct}%`;
-      $('ai-progress-text').textContent = `${pct.toFixed(0)}% (${currentJobStatus.completedCues || 0}/${currentJobStatus.totalCues || 0})`;
+      const visualPct = Math.min(100, Math.max(4, pct));
+      $('ai-progress-bar').style.width = `${visualPct}%`;
+      $('ai-progress-text').textContent = `${pct.toFixed(1)}% (${currentJobStatus.completedCues || 0}/${currentJobStatus.totalCues || 0})`;
+      const elapsedSec = currentJobStatus.elapsedSec ?? Math.floor((currentJobStatus.elapsedMs || 0) / 1000);
+      if ($('ai-progress-label')) {
+        $('ai-progress-label').textContent = `翻译中 · ${elapsedSec}s`;
+      }
     } else {
       progBox.hidden = true;
     }

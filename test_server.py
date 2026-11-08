@@ -1046,14 +1046,14 @@ def test_stage7_codex_schema_and_style_menu():
     assert sig.parameters["timeout"].default == 240, f"call_codex_translation default timeout should be 240, got {sig.parameters['timeout'].default}"
 
     j_codex_max = Job("test_j_c1", "vid", "fp", "ja", "zh-Hans", {"provider": "codex", "model": "gpt-6-astra", "effort": "low"}, batch_size=200, concurrency=1, cues=[])
-    assert j_codex_max.batch_size == 90, f"Codex batch_size should be clamped to <= 90, got {j_codex_max.batch_size}"
+    assert j_codex_max.batch_size <= 90 and j_codex_max.batch_size == 50, f"Codex batch_size should be clamped to <= 50 in Stage 8, got {j_codex_max.batch_size}"
 
     j_codex_min = Job("test_j_c2", "vid", "fp", "ja", "zh-Hans", {"provider": "codex", "model": "gpt-6-astra", "effort": "low"}, batch_size=10, concurrency=1, cues=[])
-    assert j_codex_min.batch_size == 30, f"Codex batch_size should be clamped to >= 30, got {j_codex_min.batch_size}"
+    assert j_codex_min.batch_size <= 50, f"Codex batch_size should be clamped to <= 50 in Stage 8, got {j_codex_min.batch_size}"
 
     j_agy = Job("test_j_agy", "vid", "fp", "ja", "zh-Hans", {"provider": "agy", "model": "gemini-3.8-flash", "effort": "low"}, batch_size=180, concurrency=1, cues=[])
-    assert j_agy.batch_size == 180, f"Agy batch_size should remain 180, got {j_agy.batch_size}"
-    print("  [PASS] Codex timeout (240s) & batch_size auto-convergence (30..90) verified")
+    assert j_agy.batch_size == 100, f"Agy flash batch_size should be 100 in Stage 8, got {j_agy.batch_size}"
+    print("  [PASS] Codex timeout (240s) & batch_size auto-convergence (Stage 8 intelligent sizing) verified")
 
     # 4. Userscript static assertions
     script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
@@ -1124,6 +1124,120 @@ def test_stage7_codex_schema_and_style_menu():
     print("  [PASS] Userscript Stage 7 (style tab, 3 sub-style presets, node evaluation) verified")
 
 
+def test_stage8_fast_batch_progress_and_userscript():
+    print("\n--- Test 18: Stage 8 - Fast First Batch, In-Flight Progress & Stream Rendering ---")
+    from server import Job, translate_cues_with_alignment
+
+    # 1. Non-Flash models (claude-sonnet-5-5, codex/gpt-6-luna) batch division
+    sample_cues = [{"id": f"c_{i}", "text": f"text_{i}"} for i in range(120)]
+    
+    # claude-sonnet-5-5
+    job_claude = Job(
+        "test_j_claude", "vid", "fp", "ja", "zh-Hans",
+        "claude-sonnet-5-5-low",
+        batch_size=80, concurrency=3, cues=sample_cues
+    )
+    assert len(job_claude.batches) > 1, "Should have multiple batches"
+    assert len(job_claude.batches[0]["cues"]) <= 30, f"First batch should be <= 30, got {len(job_claude.batches[0]['cues'])}"
+    for b in job_claude.batches[1:]:
+        assert len(b["cues"]) <= 50, f"Subsequent batch should be <= 50, got {len(b['cues'])}"
+    assert job_claude.concurrency == 3, f"Expected concurrency 3, got {job_claude.concurrency}"
+
+    # codex/gpt-6-luna
+    job_codex = Job(
+        "test_j_codex", "vid", "fp", "ja", "zh-Hans",
+        {"provider": "codex", "model": "gpt-6-luna", "effort": "low"},
+        batch_size=80, concurrency=3, cues=sample_cues
+    )
+    assert len(job_codex.batches) > 1, "Should have multiple batches"
+    assert len(job_codex.batches[0]["cues"]) <= 30, f"First batch should be <= 30, got {len(job_codex.batches[0]['cues'])}"
+    for b in job_codex.batches[1:]:
+        assert len(b["cues"]) <= 50, f"Subsequent batch should be <= 50, got {len(b['cues'])}"
+
+    # Flash model: batch 1 is <= 30, subsequent batches <= 100
+    job_flash = Job(
+        "test_j_flash", "vid", "fp", "ja", "zh-Hans",
+        "gemini-3.8-flash-low",
+        batch_size=180, concurrency=3, cues=sample_cues
+    )
+    assert len(job_flash.batches[0]["cues"]) <= 30
+    for b in job_flash.batches[1:]:
+        assert len(b["cues"]) <= 100
+
+    print("  [PASS] Non-flash (claude, codex) & flash fast-first-batch (30 cues) & std batch sizing verified")
+
+    # 2. to_progress_dict() in-flight smooth progress estimation
+    job_prog = Job(
+        "test_j_prog", "vid", "fp", "ja", "zh-Hans",
+        "claude-sonnet-5-5-low",
+        batch_size=80, concurrency=3, cues=sample_cues
+    )
+    job_prog.status = "running"
+    job_prog.start_time = time.time() - 6.0
+    job_prog.batches[0]["started_at"] = time.time() - 6.0
+    
+    prog = job_prog.to_progress_dict()
+    assert prog["completedCues"] == 0, f"completedCues should be 0, got {prog['completedCues']}"
+    assert prog["percent"] > 0.0, f"percent should be > 0 while running, got {prog['percent']}"
+    assert prog["elapsedSec"] >= 6, f"elapsedSec should be >= 6, got {prog['elapsedSec']}"
+    assert prog["inFlightBatches"] == 1, f"inFlightBatches should be 1, got {prog['inFlightBatches']}"
+    assert "已耗时" in prog["message"] and "6s" in prog["message"], f"Unexpected message: {prog['message']}"
+
+    # Also test completed status
+    job_prog.status = "completed"
+    prog_done = job_prog.to_progress_dict()
+    assert prog_done["percent"] == 100.0
+    print("  [PASS] to_progress_dict() in-flight smooth percent, elapsedSec & inFlightBatches verified")
+
+    # 3. Split-half retry on timeout
+    import re
+    call_count = 0
+    def mock_engine_fail_then_succeed(prompt, model, proc_tracker=None):
+        nonlocal call_count
+        call_count += 1
+        m = re.search(r"输入 cues:\s*(\[.*\])", prompt, re.DOTALL)
+        if m:
+            cues_in = json.loads(m.group(1))
+            if len(cues_in) > 10:
+                raise TimeoutError("Simulated batch timeout for large cue count")
+            return [{"id": c["id"], "text": f"译_{c['text']}"} for c in cues_in]
+        raise ValueError("Invalid prompt")
+
+    import server
+    orig_engine = server.execute_translation_engine
+    try:
+        server.execute_translation_engine = mock_engine_fail_then_succeed
+        test_cues_split = [{"id": f"sc_{i}", "text": f"原文_{i}"} for i in range(16)]
+        res_split = translate_cues_with_alignment(
+            test_cues_split,
+            source_lang="ja",
+            target_lang="zh-Hans",
+            model="gemini-3.8-flash-low",
+            overwrite=True
+        )
+        assert len(res_split) == 16, f"Expected 16 translations, got {len(res_split)}"
+        assert call_count >= 3, f"Expected at least 3 engine invocations (1 fail + 2 splits), got {call_count}"
+        print("  [PASS] translate_cues_with_alignment auto split-half retry on TimeoutError verified")
+    finally:
+        server.execute_translation_engine = orig_engine
+
+    # 4. Userscript Stage 8 checks
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    assert "include_partial=1" in u_code, "Userscript must request include_partial=1 in startPollingJob"
+    assert "cue-progress-stripes" in u_code, "Userscript must contain cue-progress-stripes animation in CSS"
+    assert "ai-progress-label" in u_code, "Userscript must contain #ai-progress-label element"
+    assert "applyTranslatedCues(rawCues, data.translations)" in u_code, "Userscript must incrementally apply translations in poll"
+    assert "batchSize: 80" in u_code or "batchSize:80" in u_code, "Userscript should send batchSize 80"
+    assert "concurrency: 3" in u_code or "concurrency:3" in u_code, "Userscript should send concurrency 3"
+
+    node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
+    print("  [PASS] Userscript Stage 8 (include_partial=1, stripes CSS, ai-progress-label, node --check 0 errors) verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -1143,8 +1257,9 @@ def main():
         test_bilingual_subtitles()
         test_episode_library()
         test_stage7_codex_schema_and_style_menu()
+        test_stage8_fast_batch_progress_and_userscript()
         print("\n==========================================")
-        print("🎉 ALL 17 TESTS PASSED SUCCESSFULLY! (17/17)")
+        print("🎉 ALL 18 TESTS PASSED SUCCESSFULLY! (18/18)")
         print("==========================================")
         return 0
     except Exception as e:

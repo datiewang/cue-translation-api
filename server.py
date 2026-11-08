@@ -759,7 +759,7 @@ def get_model_registry():
 
 
 
-def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effort: str = None, timeout: int = 120, proc_tracker: ProcTracker = None, model: str = None):
+def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effort: str = None, timeout: int = 180, proc_tracker: ProcTracker = None, model: str = None):
     target = model or model_base
     if effort is None:
         spec = resolve_model_spec(target)
@@ -945,7 +945,7 @@ def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort:
                     pass
 
 
-def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", effort: str = "low", timeout: int = 120, proc_tracker: ProcTracker = None, model: str = None):
+def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", effort: str = "low", timeout: int = 240, proc_tracker: ProcTracker = None, model: str = None):
     m_base = model or model_base
     m_effort = effort or "low"
     if ":" in m_base:
@@ -1155,7 +1155,38 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
 """
 
     logger.info(f"Invoking {model_spec.provider}/{model_spec.model_base} ({model_spec.effort}) for {len(uncached_cues)} cues...")
-    raw_translations = execute_translation_engine(prompt, model_spec, proc_tracker=proc_tracker)
+    try:
+        raw_translations = execute_translation_engine(prompt, model_spec, proc_tracker=proc_tracker)
+    except (TimeoutError, RuntimeError, ValueError) as e:
+        if not (cancel_check and cancel_check()) and len(uncached_cues) > 10:
+            logger.warning(
+                f"Translation engine call failed with {type(e).__name__}: {e}. "
+                f"Auto split-half retry: splitting {len(uncached_cues)} cues into two halves..."
+            )
+            mid = len(uncached_cues) // 2
+            left_cues = uncached_cues[:mid]
+            right_cues = uncached_cues[mid:]
+            left_res = translate_cues_with_alignment(
+                left_cues,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                model=model_spec,
+                proc_tracker=proc_tracker,
+                cancel_check=cancel_check,
+                overwrite=overwrite
+            )
+            right_res = translate_cues_with_alignment(
+                right_cues,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                model=model_spec,
+                proc_tracker=proc_tracker,
+                cancel_check=cancel_check,
+                overwrite=overwrite
+            )
+            raw_translations = left_res + right_res
+        else:
+            raise e
 
     result_map = dict(cached_map)
     for item in raw_translations:
@@ -1339,26 +1370,53 @@ class Job:
         self.model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         self.model = self.model_spec.cache_model_key
         self.overwrite = overwrite
-        if self.model_spec.provider == "codex":
-            self.batch_size = max(30, min(90, batch_size))
+
+        try:
+            c_val = int(concurrency) if concurrency is not None else 3
+        except (ValueError, TypeError):
+            c_val = 3
+        self.concurrency = max(1, min(4, c_val))
+
+        try:
+            b_val = int(batch_size) if batch_size is not None else 80
+        except (ValueError, TypeError):
+            b_val = 80
+
+        # Intelligent batch size by model
+        m_provider = str(getattr(self.model_spec, "provider", "")).lower()
+        m_base = str(getattr(self.model_spec, "model_base", "")).lower()
+        if m_provider == "agy" and ("flash" in m_base or "haiku" in m_base):
+            std_batch_size = min(b_val, 100)
         else:
-            self.batch_size = max(50, min(250, batch_size))
-        self.concurrency = max(1, min(3, concurrency))
+            std_batch_size = min(b_val, 50)
+        std_batch_size = max(10, std_batch_size)
+        self.std_batch_size = std_batch_size
+        self.batch_size = std_batch_size
+
         self.cues = cues
         self.total_cues = len(cues)
         
-        # Partition into batches
+        # Fast first batch (30 cues) if total_cues > 40
         self.batches = []
-        for i in range(0, self.total_cues, self.batch_size):
-            b_cues = cues[i:i + self.batch_size]
-            b_index = len(self.batches) + 1
+        if self.total_cues > 40:
+            first_n = min(30, self.total_cues)
+            batch_slices = [cues[0:first_n]]
+            for i in range(first_n, self.total_cues, std_batch_size):
+                batch_slices.append(cues[i:i + std_batch_size])
+        else:
+            batch_slices = []
+            for i in range(0, self.total_cues, std_batch_size):
+                batch_slices.append(cues[i:i + std_batch_size])
+
+        for idx, b_cues in enumerate(batch_slices, start=1):
             b_sha = compute_cues_sha256(b_cues)
             self.batches.append({
-                "index": b_index,
+                "index": idx,
                 "cues": b_cues,
                 "sha256": b_sha,
                 "completed": False,
                 "cached": False,
+                "started_at": None,
                 "translations": None
             })
         self.total_batches = len(self.batches)
@@ -1396,15 +1454,39 @@ class Job:
             elapsed = self.elapsed_ms
             if self.start_time and self.status in ("running", "queued"):
                 elapsed = int((time.time() - self.start_time) * 1000)
+            elapsed_sec = int(elapsed / 1000)
+
+            running_batches = [b for b in self.batches if not b["completed"] and b.get("started_at") is not None]
+            in_flight_cues = 0.0
+            m_str = str(self.model).lower()
+            expected_sec = 18.0 if ("flash" in m_str or "haiku" in m_str) else 32.0
+            for b in running_batches:
+                batch_elapsed = max(0.0, time.time() - b["started_at"])
+                est_ratio = min(0.85, batch_elapsed / expected_sec)
+                in_flight_cues += len(b["cues"]) * est_ratio
+
+            if self.status == "completed":
+                display_percent = 100.0
+                msg = self.message
+            elif self.status == "running" and self.total_cues > 0:
+                effective_cues = self.completed_cues + in_flight_cues
+                display_percent = round(min(99.0, max(0.8, effective_cues / self.total_cues * 100.0)), 1)
+                msg = f"正在并发翻译 ({self.completed_batches}/{self.total_batches} 批已完成 · 已耗时 {elapsed_sec}s)..."
+            else:
+                display_percent = round(self.percent, 1)
+                msg = self.message
+
             return {
                 "completedBatches": self.completed_batches,
                 "totalBatches": self.total_batches,
                 "completedCues": self.completed_cues,
                 "totalCues": self.total_cues,
                 "cachedBatches": self.cached_batches,
-                "percent": round(self.percent, 1),
+                "percent": display_percent,
                 "elapsedMs": elapsed,
-                "message": self.message
+                "elapsedSec": elapsed_sec,
+                "inFlightBatches": len(running_batches),
+                "message": msg
             }
 
     def cancel(self):
@@ -1579,7 +1661,7 @@ class JobManager:
         job.status = "running"
         job.start_time = time.time()
         job.percent = (job.completed_cues / job.total_cues * 100) if job.total_cues > 0 else 0.0
-        job.message = f"正在翻译第 {job.completed_batches + 1}/{job.total_batches} 批 ({job.completed_cues}/{job.total_cues} 条)..."
+        job.message = f"正在并发翻译 ({job.completed_batches}/{job.total_batches} 批已完成 · 已耗时 0s)..."
         job.persist_to_db()
 
         # Dispatch background processor
@@ -1597,6 +1679,9 @@ class JobManager:
         def process_batch(b):
             if job.cancel_requested.is_set():
                 return
+            
+            with job.lock:
+                b["started_at"] = time.time()
             
             proc_tracker = ProcTracker(
                 on_register=job.register_proc,
@@ -1642,7 +1727,8 @@ class JobManager:
                     job.completed_cues += len(b["cues"])
                     job.percent = (job.completed_cues / job.total_cues * 100) if job.total_cues > 0 else 0.0
                     job.elapsed_ms = int((time.time() - job.start_time) * 1000)
-                    job.message = f"正在翻译第 {min(job.completed_batches + 1, job.total_batches)}/{job.total_batches} 批 ({job.completed_cues}/{job.total_cues} 条)..."
+                    elapsed_sec = int(job.elapsed_ms / 1000)
+                    job.message = f"正在并发翻译 ({job.completed_batches}/{job.total_batches} 批已完成 · 已耗时 {elapsed_sec}s)..."
                 job.persist_to_db()
             except Exception as e:
                 if job.cancel_requested.is_set():
@@ -1998,8 +2084,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
             model_spec = resolve_model_spec(req_body)
-            batch_size = int(req_body.get("batchSize", 180))
-            concurrency = int(req_body.get("concurrency", 2))
+            batch_size = int(req_body.get("batchSize", 80))
+            concurrency = int(req_body.get("concurrency", 3))
             
             source_fingerprint = req_body.get("sourceFingerprint")
             if not source_fingerprint:
