@@ -205,6 +205,12 @@
   function setFilterSdh(val) {
     localStorage.setItem('cue_filter_sdh', val ? 'true' : 'false');
   }
+  function getBilingualMode() {
+    return localStorage.getItem('cue_bilingual_mode') !== 'false';
+  }
+  function setBilingualMode(val) {
+    localStorage.setItem('cue_bilingual_mode', val ? 'true' : 'false');
+  }
 
   const DEFAULT_PROVIDERS = [
     {
@@ -375,17 +381,22 @@
         localStorage.removeItem(key);
         return;
       }
-      if (source && source.length > 500000) {
-        statusMessage = '文件较大，本次不保存字幕源码';
-        return;
-      }
-      localStorage.setItem(key, JSON.stringify({
+      const toSave = {
         activeMode,
         source: activeMode === 'local' ? source : '',
         filename,
         offset,
         fontScale
-      }));
+      };
+      if (cues && cues.length) {
+        try {
+          const cuesJson = JSON.stringify(cues);
+          if (cuesJson.length < 500000) {
+            toSave.cues = cues;
+          }
+        } catch (e) {}
+      }
+      localStorage.setItem(key, JSON.stringify(toSave));
     } catch (e) {
       console.warn('[Cue]', e);
     }
@@ -407,7 +418,9 @@
         filename = saved.filename || '';
         offset = Number(saved.offset) || 0;
         fontScale = Number(saved.fontScale) || 1;
-        if (source && activeMode === 'local') {
+        if (Array.isArray(saved.cues) && saved.cues.length > 0) {
+          cues = saved.cues;
+        } else if (source && activeMode === 'local') {
           cues = parseSubtitles(source);
         }
       }
@@ -450,6 +463,7 @@
 
     const result = [];
     let counter = 1;
+    const cjkRegex = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uac00-\ud7af]/;
 
     for (const block of blocks) {
       const lines = block.trim().split('\n');
@@ -459,11 +473,24 @@
       const match = lines[i].match(pattern);
       const start = parseTime(match[1]);
       const end = parseTime(match[2]);
-      const rawText = lines.slice(i + 1).join(' ').replace(/<[^>]*>/g, '');
-      const text = cleanSubtitleText(rawText);
+      const contentLines = lines.slice(i + 1)
+        .map((l) => l.replace(/<[^>]*>/g, '').trim())
+        .filter(Boolean);
+
+      if (!contentLines.length) continue;
+
+      let text = '';
+      let origText = '';
+      if (contentLines.length >= 2 && (cjkRegex.test(contentLines[0]) !== cjkRegex.test(contentLines[1]))) {
+        text = cleanSubtitleText(contentLines[0]);
+        origText = cleanSubtitleText(contentLines.slice(1).join(' '));
+      } else {
+        text = cleanSubtitleText(contentLines.join(' '));
+        origText = '';
+      }
 
       if (Number.isFinite(start) && Number.isFinite(end) && end > start && text) {
-        result.push({ id: `subtitle${counter++}`, start, end, startSec: start, endSec: end, text });
+        result.push({ id: `subtitle${counter++}`, start, end, startSec: start, endSec: end, text, origText });
       }
     }
     return result.sort((a, b) => a.startSec - b.startSec);
@@ -500,7 +527,7 @@
     oldRoots.forEach((el) => el.remove());
   }
 
-  function findSubtitle(time) {
+  function findSubtitleCue(time) {
     let low = 0;
     let high = cues.length - 1;
     let found = -1;
@@ -516,7 +543,12 @@
     }
 
     const cue = cues[found];
-    return cue && time < cue.endSec ? cue.text : '';
+    return cue && time < cue.endSec ? cue : null;
+  }
+
+  function findSubtitle(time) {
+    const cue = findSubtitleCue(time);
+    return cue ? cue.text : '';
   }
 
   // ===== Subtitle Appearance & Style Calculation =====
@@ -711,15 +743,44 @@
     }
 
     const time = video.currentTime - offset;
-    let text = cleanSubtitleText(findSubtitle(time));
-    if (getFilterSdh()) {
-      text = stripSdhContent(text);
+    const cue = findSubtitleCue(time);
+    if (!cue) {
+      if (lastText !== '') {
+        caption.textContent = '';
+        lastText = '';
+      }
+      return;
     }
 
-    if (text !== lastText) {
-      // Single-line textContent rendering: eliminates all double lines and layout bugs
-      caption.textContent = text;
-      lastText = text;
+    let mainText = cleanSubtitleText(cue.text);
+    let subText = cleanSubtitleText(cue.origText || '');
+    if (getFilterSdh()) {
+      mainText = stripSdhContent(mainText);
+      if (subText) {
+        subText = stripSdhContent(subText);
+      }
+    }
+
+    if (!mainText) {
+      if (lastText !== '') {
+        caption.textContent = '';
+        lastText = '';
+      }
+      return;
+    }
+
+    const bilingual = getBilingualMode();
+    const showSub = bilingual && Boolean(subText) && subText !== mainText;
+    const renderKey = `${mainText}\n__SUB__\n${showSub ? subText : ''}`;
+
+    if (renderKey !== lastText) {
+      if (showSub) {
+        caption.innerHTML = `<span class="cue-line-main">${h(mainText)}</span><span class="cue-line-sub">${h(subText)}</span>`;
+      } else {
+        caption.innerHTML = `<span class="cue-line-main">${h(mainText)}</span>`;
+        // caption.textContent = text;
+      }
+      lastText = renderKey;
     }
 
     applyCaptionStyle();
@@ -1285,7 +1346,8 @@
     }
     cues = rawCues.map((c) => ({
       ...c,
-      text: map[c.id] || c.text
+      text: map[c.id] || cleanSubtitleText(c.text),
+      origText: cleanSubtitleText(c.origText || c.text)
     }));
     translatedResult = { translations };
   }
@@ -1363,14 +1425,23 @@
   function downloadVtt() {
     if (!cues.length) return;
     const filterSdh = getFilterSdh();
+    const bilingual = getBilingualMode();
     let out = 'WEBVTT\n\n';
     for (const cue of cues) {
       let cueText = cleanSubtitleText(cue.text);
+      let origText = cleanSubtitleText(cue.origText || '');
       if (filterSdh) {
         cueText = stripSdhContent(cueText);
+        if (origText) {
+          origText = stripSdhContent(origText);
+        }
       }
       if (!cueText) continue;
-      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${cueText}\n\n`;
+      let body = cueText;
+      if (bilingual && origText && origText !== cueText) {
+        body = `${cueText}\n${origText}`;
+      }
+      out += `${cue.id}\n${formatTimeVtt(cue.startSec)} --> ${formatTimeVtt(cue.endSec)}\n${body}\n\n`;
     }
     const blob = new Blob([out], { type: 'text/vtt;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1435,6 +1506,26 @@
         text-shadow: 0 0 7px #000, 0 2px 4px #000;
         pointer-events: none;
         user-select: none;
+      }
+
+      #caption .cue-line-main {
+        display: block;
+        font-size: 1em;
+        line-height: 1.28;
+        color: inherit;
+        font-weight: inherit;
+        text-shadow: 0 0 7px rgba(0,0,0,0.95), 0 2px 4px rgba(0,0,0,0.95);
+      }
+
+      #caption .cue-line-sub {
+        display: block;
+        font-size: 0.68em;
+        line-height: 1.22;
+        margin-top: 0.22em;
+        color: rgba(235, 235, 242, 0.86);
+        font-weight: 400;
+        letter-spacing: 0.01em;
+        text-shadow: 0 0 5px rgba(0,0,0,0.95), 0 1px 3px rgba(0,0,0,0.95);
       }
 
       /* Floating Capsule Trigger */
@@ -2001,6 +2092,11 @@
 
       <div class="divider"></div>
 
+      <button id="btn-toggle-bilingual" class="action full">
+        ${icon('captions', 14)} <span>双语字幕 (底部显示原文小字)</span>
+        <span id="bilingual-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
+      </button>
+
       <button id="btn-toggle-sdh" class="action full">
         ${icon('filter', 14)} <span>过滤括号听力辅助 (SDH)</span>
         <span id="sdh-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
@@ -2179,6 +2275,19 @@
     shadow.querySelectorAll('.weight-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.weight === curWeight);
     });
+
+    // Bilingual Mode state
+    const bilingualActive = getBilingualMode();
+    const bilingualBadge = $('bilingual-status-badge');
+    const bilingualBtn = $('btn-toggle-bilingual');
+    if (bilingualBadge) {
+      bilingualBadge.textContent = bilingualActive ? '已开启' : '已关闭';
+      bilingualBadge.style.color = bilingualActive ? '#22c55e' : 'var(--cue-muted)';
+      bilingualBadge.style.background = bilingualActive ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
+    }
+    if (bilingualBtn) {
+      bilingualBtn.classList.toggle('active', bilingualActive);
+    }
 
     // SDH Filter state
     const sdhActive = getFilterSdh();
@@ -2446,6 +2555,19 @@
     recordActivity();
   };
   $('btn-bottom-up').onclick = () => adjustBottom(2);
+
+  // Bilingual Toggle
+  const btnBilingual = $('btn-toggle-bilingual');
+  if (btnBilingual) {
+    btnBilingual.onclick = () => {
+      const next = !getBilingualMode();
+      setBilingualMode(next);
+      lastText = null;
+      render();
+      update();
+      recordActivity();
+    };
+  }
 
   // SDH Toggle
   $('btn-toggle-sdh').onclick = () => {

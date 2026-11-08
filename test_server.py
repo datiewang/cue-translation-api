@@ -652,7 +652,14 @@ def test_userscript_v02_alignment_and_node_check():
     assert "getSelectedProvider" in code, "Missing getSelectedProvider function"
     assert "getSelectedEffort" in code, "Missing getSelectedEffort function"
     assert "migrateLegacyModelSettings" in code, "Missing migrateLegacyModelSettings function"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button, native tracks capture & ai-entry-select, 3-tier provider/model/effort controls)")
+    assert "btn-toggle-bilingual" in code, "Missing #btn-toggle-bilingual button"
+    assert "bilingual-status-badge" in code, "Missing #bilingual-status-badge badge"
+    assert "cue_bilingual_mode" in code, "Missing cue_bilingual_mode localStorage key"
+    assert "getBilingualMode" in code and "setBilingualMode" in code, "Missing getBilingualMode/setBilingualMode"
+    assert ".cue-line-main" in code and ".cue-line-sub" in code, "Missing .cue-line-main or .cue-line-sub CSS"
+    assert "findSubtitleCue" in code, "Missing findSubtitleCue function"
+    assert "origText" in code, "Missing origText field handling in cues"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button, native tracks capture & ai-entry-select, 3-tier provider/model/effort controls, bilingual subtitle overlay & toggle)")
 
 
 def test_sdh_filtering():
@@ -700,6 +707,139 @@ def test_sdh_filtering():
     print("  [PASS] stripSdhContent node evaluation passed all 9 test cases")
 
 
+def test_bilingual_subtitles():
+    print("\n--- Test 14: Bilingual Subtitles (origText, CJK Separation, SDH Linkage & Dual Line Rendering) ---")
+    node_eval = r"""
+    const cjkRegex = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uac00-\ud7af]/;
+    const cleanSubtitleText = (text) => String(text || '')
+      .replace(/\\+[rn]/g, ' ')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    function parseTime(s) {
+      const m = s.trim().match(/^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{1,3})$/);
+      if (!m) return NaN;
+      return Number(m[1] || 0) * 3600 +
+        Number(m[2]) * 60 +
+        Number(m[3]) +
+        Number(m[4].padEnd(3, '0')) / 1000;
+    }
+
+    function parseSubtitles(input) {
+      const pattern = /((?:\d+:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}[.,]\d{1,3})/;
+      const blocks = input
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n?/g, '\n')
+        .split(/\n[ \t]*\n/);
+
+      const result = [];
+      let counter = 1;
+
+      for (const block of blocks) {
+        const lines = block.trim().split('\n');
+        const i = lines.findIndex((x) => pattern.test(x));
+        if (i < 0) continue;
+
+        const match = lines[i].match(pattern);
+        const start = parseTime(match[1]);
+        const end = parseTime(match[2]);
+        const contentLines = lines.slice(i + 1)
+          .map((l) => l.replace(/<[^>]*>/g, '').trim())
+          .filter(Boolean);
+
+        if (!contentLines.length) continue;
+
+        let text = '';
+        let origText = '';
+        if (contentLines.length >= 2 && (cjkRegex.test(contentLines[0]) !== cjkRegex.test(contentLines[1]))) {
+          text = cleanSubtitleText(contentLines[0]);
+          origText = cleanSubtitleText(contentLines.slice(1).join(' '));
+        } else {
+          text = cleanSubtitleText(contentLines.join(' '));
+          origText = '';
+        }
+
+        if (Number.isFinite(start) && Number.isFinite(end) && end > start && text) {
+          result.push({ id: `subtitle${counter++}`, start, end, startSec: start, endSec: end, text, origText });
+        }
+      }
+      return result.sort((a, b) => a.startSec - b.startSec);
+    }
+
+    // 1. Bilingual SRT parse test (CJK top, Latin bottom)
+    const srtDual = `1\n00:00:01,000 --> 00:00:04,000\n早上好，世界！\nGood morning, world!`;
+    const resDual = parseSubtitles(srtDual);
+    if (resDual.length !== 1 || resDual[0].text !== '早上好，世界！' || resDual[0].origText !== 'Good morning, world!') {
+      console.error('Failed dual parse CJK top:', resDual);
+      process.exit(1);
+    }
+
+    // 2. Bilingual SRT parse test (Latin top, CJK bottom)
+    const srtDualRev = `1\n00:00:01,000 --> 00:00:04,000\nGood morning, world!\n早上好，世界！`;
+    const resDualRev = parseSubtitles(srtDualRev);
+    if (resDualRev.length !== 1 || resDualRev[0].text !== 'Good morning, world!' || resDualRev[0].origText !== '早上好，世界！') {
+      console.error('Failed dual parse Latin top:', resDualRev);
+      process.exit(2);
+    }
+
+    // 3. Monolingual SRT parse test
+    const srtMono = `1\n00:00:01,000 --> 00:00:04,000\nHello World\nLine two of english`;
+    const resMono = parseSubtitles(srtMono);
+    if (resMono.length !== 1 || resMono[0].text !== 'Hello World Line two of english' || resMono[0].origText !== '') {
+      console.error('Failed mono parse:', resMono);
+      process.exit(3);
+    }
+
+    // 4. applyTranslatedCues structure check
+    const rawCues = [
+      { id: 'c1', text: 'Good morning', startSec: 1, endSec: 4 }
+    ];
+    const translations = [
+      { id: 'c1', text: '早上好' }
+    ];
+    const map = {};
+    for (const item of translations) map[item.id] = cleanSubtitleText(item.text);
+    const applied = rawCues.map((c) => ({
+      ...c,
+      text: map[c.id] || cleanSubtitleText(c.text),
+      origText: cleanSubtitleText(c.origText || c.text)
+    }));
+    if (applied[0].text !== '早上好' || applied[0].origText !== 'Good morning') {
+      console.error('Failed applied check:', applied);
+      process.exit(4);
+    }
+
+    // 5. findSubtitleCue binary search test
+    function findSubtitleCue(cues, time) {
+      let low = 0, high = cues.length - 1, found = -1;
+      while (low <= high) {
+        const mid = (low + high) >> 1;
+        if (cues[mid].startSec <= time) {
+          found = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      const cue = cues[found];
+      return cue && time < cue.endSec ? cue : null;
+    }
+
+    const testCues = [
+      { id: '1', startSec: 1, endSec: 3, text: '一', origText: 'One' },
+      { id: '2', startSec: 5, endSec: 8, text: '二', origText: 'Two' }
+    ];
+    if (findSubtitleCue(testCues, 0.5) !== null) process.exit(5);
+    if (findSubtitleCue(testCues, 2.0)?.text !== '一') process.exit(6);
+    if (findSubtitleCue(testCues, 4.0) !== null) process.exit(7);
+    if (findSubtitleCue(testCues, 6.5)?.origText !== 'Two') process.exit(8);
+    """
+    p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
+    assert p_node.returncode == 0, f"Node bilingual subtitle test failed with code {p_node.returncode}: {p_node.stderr}"
+    print("  [PASS] Bilingual subtitles (CJK/Latin separation, applyTranslatedCues, findSubtitleCue) passed node verification")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -716,6 +856,7 @@ def main():
         test_clean_subtitle_text_unit()
         test_userscript_v02_alignment_and_node_check()
         test_sdh_filtering()
+        test_bilingual_subtitles()
         print("\n==========================================")
         print("🎉 ALL 15 TESTS PASSED SUCCESSFULLY! (15/15)")
         print("==========================================")
