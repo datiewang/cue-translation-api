@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.4
+// @version      0.3.5
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.4';
+  const VERSION = '0.3.5';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -88,10 +88,22 @@
 
   // AI Job State
   let activeJobId = null;
+  let isAutoCreatedJob = false;
+  let autoEvaluationRunning = false;
+  let autoPausedForCurrentSession = false;
+  let autoEvaluationState = {
+    status: 'idle', // 'idle' | 'evaluating' | 'cached' | 'no_chinese_needed' | 'waiting_track' | 'waiting_activation' | 'capturing' | 'submitting' | 'translating' | 'completed' | 'failed' | 'no_source'
+    message: '',
+    targetLang: 'zh-Hans',
+    sourceTrack: null,
+    appliedVersion: null,
+    retries: 0
+  };
   let pollIntervalTimer = null;
   let currentJobStatus = null;
   let translatedResult = null;
   let episodeVersions = [];
+  let lastLibraryFetchError = null;
 
   // Settings & Presets
   const DEFAULT_ENDPOINTS = [
@@ -182,6 +194,12 @@
   }
   function setTargetLanguage(val) {
     localStorage.setItem('cue_target_lang', val);
+  }
+  function getAutoTranslate() {
+    return localStorage.getItem('cue_auto_translate') === 'true';
+  }
+  function setAutoTranslate(val) {
+    localStorage.setItem('cue_auto_translate', val ? 'true' : 'false');
   }
   function getFontFamilyChoice() {
     return localStorage.getItem('cue_font_family_choice') || 'default';
@@ -527,6 +545,11 @@
           if (cap) cap.textContent = '';
         }
         playbackIdentityStatus = 'conflict';
+        isAutoCreatedJob = false;
+        autoEvaluationRunning = false;
+        currentEvaluationPromise = null;
+        autoPausedForCurrentSession = false;
+        autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
         currentEpisodeMeta = extractEpisodeMeta();
         statusMessage = `播放身份冲突: URL(${ident.urlVid}) ≠ 播放器(${ident.playerVid})。已禁止提交、上屏与写库。请点击「重新识别」或核对播放状态。`;
         refreshUI();
@@ -553,6 +576,11 @@
           if (cap) cap.textContent = '';
         }
         playbackIdentityStatus = 'none';
+        isAutoCreatedJob = false;
+        autoEvaluationRunning = false;
+        currentEvaluationPromise = null;
+        autoPausedForCurrentSession = false;
+        autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
         currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
         refreshUI();
       }
@@ -568,6 +596,11 @@
       activeVideoId = curVid;
       activeKey = curVid;
       playbackIdentityStatus = ident.status;
+      isAutoCreatedJob = false;
+      autoEvaluationRunning = false;
+      currentEvaluationPromise = null;
+      autoPausedForCurrentSession = false;
+      autoEvaluationState = { status: 'idle', message: '', targetLang: 'zh-Hans', sourceTrack: null, appliedVersion: null, retries: 0 };
       cues = [];
       source = '';
       filename = '';
@@ -585,6 +618,9 @@
       if (ident.status === 'confirmed') {
         restore(curVid);
         void fetchEpisodeLibrary(curVid, currentEpoch);
+        if (getAutoTranslate() && activeMode === 'ai') {
+          void evaluateAutoTranslation();
+        }
       } else {
         statusMessage = '播放身份识别中（待确认），已暂停自动提交与写库。';
       }
@@ -598,6 +634,9 @@
       }
       if (force && ident.status === 'confirmed') {
         void fetchEpisodeLibrary(curVid, playbackEpoch);
+        if (getAutoTranslate() && activeMode === 'ai') {
+          void evaluateAutoTranslation(true);
+        }
       }
       refreshUI();
     }
@@ -1071,6 +1110,13 @@
       panel.hidden = true;
       toggle.classList.remove('active');
     }
+
+    // Periodic check for auto-translate when tracks arrive or newly confirmed
+    if (getAutoTranslate() && isCurrentVideoConfirmed() && activeMode === 'ai' && cues.length === 0 && !activeJobId && !autoPausedForCurrentSession && !autoEvaluationRunning) {
+      if (autoEvaluationState.status === 'idle' || autoEvaluationState.status === 'waiting_track') {
+        void evaluateAutoTranslation();
+      }
+    }
   }
 
   // ===== Timing Offset & Font Adjustments =====
@@ -1379,6 +1425,82 @@
     return Reflect.apply(xhrSend, this, args);
   };
 
+  // ---------------- Subtitle Language & Track Classification ----------------
+  function normalizeBcp47(langStr) {
+    if (!langStr) return '';
+    return String(langStr).trim().replace(/_/g, '-').toLowerCase();
+  }
+
+  function isChineseLang(langStr, label = '') {
+    const s = normalizeBcp47(langStr);
+    const lbl = String(label || '').toLowerCase();
+    if (s === 'zh' || s.startsWith('zh-') || s === 'chinese' || s.includes('chinese')) return true;
+    if (/(?:中文|汉语|华语|chinese|mandarin|cantonese|国语|普通话)/i.test(lbl)) return true;
+    return false;
+  }
+
+  function isZhHans(langStr, label = '') {
+    const s = normalizeBcp47(langStr);
+    const lbl = String(label || '').toLowerCase();
+    if (['zh-hans', 'zh-cn', 'zh-sg'].some((p) => s === p || s.startsWith(p + '-'))) return true;
+    if (/(?:简体|简中|hans|simplified)/i.test(lbl)) return true;
+    return false;
+  }
+
+  function isZhHant(langStr, label = '') {
+    const s = normalizeBcp47(langStr);
+    const lbl = String(label || '').toLowerCase();
+    if (['zh-hant', 'zh-tw', 'zh-hk', 'zh-mo'].some((p) => s === p || s.startsWith(p + '-'))) return true;
+    if (/(?:繁体|繁中|hant|traditional)/i.test(lbl)) return true;
+    return false;
+  }
+
+  function isJapaneseLang(langStr, label = '') {
+    const s = normalizeBcp47(langStr);
+    const lbl = String(label || '').toLowerCase();
+    if (s === 'ja' || s.startsWith('ja-') || s === 'jpn' || s === 'japanese' || s.includes('japanese')) return true;
+    if (/(?:日语|日文|japanese)/i.test(lbl)) return true;
+    return false;
+  }
+
+  function isEnglishLang(langStr, label = '') {
+    const s = normalizeBcp47(langStr);
+    const lbl = String(label || '').toLowerCase();
+    if (s === 'en' || s.startsWith('en-') || s === 'eng' || s === 'english' || s.includes('english')) return true;
+    if (/(?:英语|英文|english)/i.test(lbl)) return true;
+    return false;
+  }
+
+  function isTrackNone(track) {
+    if (!track) return true;
+    const raw = track.raw || {};
+    if (raw.isNoneTrack) return true;
+    const tt = String(raw.trackType || '').toUpperCase();
+    if (tt === 'OFF' || tt === 'NONE') return true;
+    const lang = normalizeBcp47(track.lang);
+    return lang === 'off' || lang === 'none';
+  }
+
+  function isTrackForced(track) {
+    if (!track) return false;
+    const raw = track.raw || {};
+    if (raw.isForcedNarrative || raw.isForced || raw.forced) return true;
+    const rtt = String(raw.rawTrackType || raw.trackType || '').toLowerCase();
+    if (rtt.includes('forced')) return true;
+    const lbl = String(track.label || '').toLowerCase();
+    return /(?:forced|叙事)/i.test(lbl);
+  }
+
+  function isTrackSdh(track) {
+    if (!track) return false;
+    const raw = track.raw || {};
+    if (raw.isSDH || raw.isClosedCaptions) return true;
+    const rtt = String(raw.rawTrackType || raw.trackType || '').toLowerCase();
+    if (rtt.includes('sdh') || rtt.includes('cc')) return true;
+    const lbl = String(track.label || '').toLowerCase();
+    return /\b(?:sdh|cc)\b|\[cc\]/.test(lbl);
+  }
+
   // ---------------- Player Native Subtitle Tracks & Manual Capture ----------------
   function getPlayer() {
     try {
@@ -1630,7 +1752,7 @@
     if (!videoId || !/^\d+$/.test(String(videoId)) || !isCurrentVideoConfirmed()) {
       episodeVersions = [];
       refreshUI();
-      return;
+      return [];
     }
     const epochAtStart = expectedEpoch ?? playbackEpoch;
 
@@ -1646,6 +1768,8 @@
     } catch (e) {}
 
     let remoteVersions = [];
+    let remoteFailed = false;
+    let remoteErr = null;
     try {
       const url = `${endpoint}/library?videoId=${encodeURIComponent(videoId)}&includeCues=1`;
       const headers = { 'X-Requested-With': 'CueNativeTranslator' };
@@ -1656,14 +1780,20 @@
         if (Array.isArray(data.versions)) {
           remoteVersions = data.versions;
         }
+      } else {
+        remoteFailed = true;
+        remoteErr = new Error(`HTTP ${resp.status}`);
       }
     } catch (e) {
+      remoteFailed = true;
+      remoteErr = e;
       console.warn('[Cue] fetchEpisodeLibrary remote failed, using local mirror:', e);
     }
+    lastLibraryFetchError = remoteFailed ? remoteErr : null;
 
     if (videoId !== activeVideoId || epochAtStart !== playbackEpoch || !isCurrentVideoConfirmed()) {
       console.log('[Cue] Discarding library response for outdated episode', videoId);
-      return;
+      return [];
     }
 
     const map = new Map();
@@ -1691,6 +1821,7 @@
     } catch (e) {}
 
     refreshUI();
+    return merged;
   }
 
   function applyLibraryVersion(ver) {
@@ -1721,11 +1852,376 @@
     save();
     refreshUI();
     update();
+    return true;
+  }
+
+  function findBestCachedChineseVersion(versions, videoId) {
+    if (!Array.isArray(versions) || !versions.length) return null;
+    const p = getSelectedProvider();
+    const m = getSelectedModel();
+    const eff = getSelectedEffort();
+    const normKey = resolveModelKey(p, m, eff);
+
+    const valid = versions.filter((v) => {
+      if (!v || typeof v !== 'object') return false;
+      if (v.videoId && String(v.videoId) !== String(videoId)) return false;
+      if (v.attribution === 'unverified' || v.unverified) return false;
+      const lang = v.targetLanguage || v.target_lang || '';
+      if (!isChineseLang(lang)) return false;
+      if (!Array.isArray(v.cues) || v.cues.length === 0) {
+        if (!v.cueCount || v.cueCount <= 0) return false;
+      }
+      if (Array.isArray(v.cues) && v.cues.length > 0) {
+        const validCues = v.cues.filter((c) => c && (c.text || c.origText));
+        if (validCues.length === 0) return false;
+      }
+      return true;
+    });
+
+    if (!valid.length) return null;
+
+    function matchesModel(v) {
+      if (v.provider === p && (v.modelBase === m || v.model === m) && v.effort === eff) return true;
+      if (v.model === `${m}-${eff}` || v.model === normKey || v.model === m) return true;
+      return false;
+    }
+
+    function getTimestamp(v) {
+      return new Date((v.updatedAt || v.createdAt || '').replace(' ', 'T')).getTime() || 0;
+    }
+
+    valid.sort((a, b) => {
+      const aLang = a.targetLanguage || a.target_lang || '';
+      const bLang = b.targetLanguage || b.target_lang || '';
+      const aHans = isZhHans(aLang);
+      const bHans = isZhHans(bLang);
+      const aHant = isZhHant(aLang);
+      const bHant = isZhHant(bLang);
+
+      const aMatch = aHans && matchesModel(a);
+      const bMatch = bHans && matchesModel(b);
+
+      if (aMatch && !bMatch) return -1;
+      if (!aMatch && bMatch) return 1;
+
+      if (aHans && !bHans) return -1;
+      if (!aHans && bHans) return 1;
+
+      if (aHant && !bHant) return -1;
+      if (!aHant && bHant) return 1;
+
+      return getTimestamp(b) - getTimestamp(a);
+    });
+
+    return valid[0];
+  }
+
+  async function autoCaptureTrack(track, curVid, curEpoch) {
+    if (!track || !curVid || curVid !== activeVideoId || curEpoch !== playbackEpoch) return null;
+    activeTrackId = track.id;
+    let url = findResolvedSubtitleUrl(track.id);
+    if (!url) {
+      const player = getPlayer();
+      try {
+        player?.setTimedTextTrack?.(track.raw);
+      } catch (e) {}
+      url = findResolvedSubtitleUrl(track.id);
+    }
+    if (!url) {
+      statusMessage = `未找到 ${track.label} 字幕网络地址。请在播放器原生菜单中短暂切换至该字幕以激活加载。`;
+      autoEvaluationState.status = 'waiting_activation';
+      refreshUI();
+      return null;
+    }
+    try {
+      const fetchFn = typeof originalFetch === 'function' ? originalFetch : fetch;
+      const resp = await fetchFn.call(window, url, { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bytes = await readLimitedResponse(resp);
+      if (!bytes) throw new Error('字幕流读取失败');
+      if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed()) {
+        console.log('[Cue] Discarding captured track for outdated episode', curVid);
+        return null;
+      }
+      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`, curVid, curEpoch, {
+        lang: track.lang,
+        trackId: track.id,
+        verified: true
+      });
+      if (item) {
+        selectedEntryId = item.id;
+      }
+      return item;
+    } catch (e) {
+      if (curVid === activeVideoId && curEpoch === playbackEpoch) {
+        statusMessage = `自动字幕获取失败：${e?.message || String(e)}`;
+        refreshUI();
+      }
+      return null;
+    }
+  }
+
+  let currentEvaluationPromise = null;
+
+  async function evaluateAutoTranslation(force = false) {
+    if (!getAutoTranslate()) return;
+    if (activeMode === 'local') return;
+    if (autoPausedForCurrentSession && !force) return;
+    if (!isCurrentVideoConfirmed() || !activeVideoId) return;
+
+    if (currentEvaluationPromise && !force) {
+      return currentEvaluationPromise;
+    }
+
+    const curVid = activeVideoId;
+    const curEpoch = playbackEpoch;
+
+    if (activeJobId) return;
+    if (cues.length > 0 && autoEvaluationState.status === 'completed') return;
+
+    autoEvaluationRunning = true;
+    autoEvaluationState.status = 'evaluating';
+    autoEvaluationState.message = '正在自动评估当前集字幕…';
+    refreshUI();
+
+    currentEvaluationPromise = (async () => {
+      try {
+        // Step 1: Query cached Chinese versions (remote + local mirror)
+        let versions = episodeVersions;
+        if (!versions || !versions.length || String(versions[0]?.videoId) !== String(curVid)) {
+          versions = await fetchEpisodeLibrary(curVid, curEpoch);
+        }
+
+        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+          return;
+        }
+
+        // If remote failed and no local mirror versions exist, do not treat as "no cache"
+        if (lastLibraryFetchError && (!versions || versions.length === 0)) {
+          autoEvaluationState.status = 'failed';
+          autoEvaluationState.message = `版本库连接异常（${lastLibraryFetchError.message || '网络或Token错误'}），已暂停自动翻译`;
+          statusMessage = autoEvaluationState.message;
+          refreshUI();
+          return;
+        }
+
+        // Check valid Chinese cache hit
+        const bestCache = findBestCachedChineseVersion(versions, curVid);
+        if (bestCache) {
+          if ((!bestCache.cues || !bestCache.cues.length) && bestCache.versionId) {
+            try {
+              const endpoint = getApiEndpoint();
+              const token = getApiToken();
+              const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+              if (token) headers['X-Cue-Token'] = token;
+              const cResp = await fetch(`${endpoint}/library/${encodeURIComponent(bestCache.versionId)}`, { headers, mode: 'cors' });
+              if (cResp.ok) {
+                const cData = await cResp.json();
+                if (Array.isArray(cData.cues)) bestCache.cues = cData.cues;
+              }
+            } catch (e) {}
+          }
+
+          if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+            return;
+          }
+
+          const applied = applyLibraryVersion(bestCache);
+          if (applied !== false) {
+            autoEvaluationState.status = 'cached';
+            autoEvaluationState.appliedVersion = bestCache;
+            statusMessage = `已自动应用中文字幕缓存 (${bestCache.displayModel || bestCache.model})`;
+            refreshUI();
+            return;
+          }
+        }
+
+        // Step 2: No valid cache -> Check subtitle tracks
+        const allTracks = getTracks();
+        if (!allTracks || allTracks.length === 0) {
+          autoEvaluationState.status = 'waiting_track';
+          autoEvaluationState.message = '正在等待播放器字幕轨道就绪…';
+          statusMessage = autoEvaluationState.message;
+          refreshUI();
+          return;
+        }
+
+        const usableTracks = allTracks.filter((t) => !isTrackNone(t) && !isTrackForced(t));
+
+        // Check if complete Chinese track exists
+        const hasCompleteChinese = usableTracks.some((t) => isChineseLang(t.lang, t.label));
+        if (hasCompleteChinese) {
+          autoEvaluationState.status = 'no_chinese_needed';
+          autoEvaluationState.message = '已有中文字幕，无需自动翻译';
+          statusMessage = '已有中文字幕，无需自动翻译';
+          refreshUI();
+          return;
+        }
+
+        // Step 3: Source selection: JA first, then EN (prefer regular over SDH, exclude forced)
+        const jaTracks = usableTracks.filter((t) => isJapaneseLang(t.lang, t.label));
+        jaTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
+
+        const enTracks = usableTracks.filter((t) => isEnglishLang(t.lang, t.label));
+        enTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
+
+        const chosenTrack = jaTracks[0] || enTracks[0];
+        if (!chosenTrack) {
+          autoEvaluationState.status = 'no_source';
+          autoEvaluationState.message = '无可用日/英字幕，保留手动操作';
+          statusMessage = '无可用日/英字幕，保留手动操作';
+          refreshUI();
+          return;
+        }
+
+        // Step 4: Auto-capture chosen track
+        autoEvaluationState.status = 'capturing';
+        autoEvaluationState.sourceTrack = chosenTrack;
+        autoEvaluationState.message = `正在自动抓取 ${chosenTrack.label} 轨道…`;
+        statusMessage = autoEvaluationState.message;
+        refreshUI();
+
+        let item = await autoCaptureTrack(chosenTrack, curVid, curEpoch);
+        if (!item) {
+          return;
+        }
+
+        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !isCurrentVideoConfirmed() || !getAutoTranslate()) {
+          return;
+        }
+
+        const rawCues = parseCuesFromRawEntry(item);
+        if (!rawCues.length) {
+          autoEvaluationState.status = 'failed';
+          autoEvaluationState.message = '解析原生字幕失败，请确认轨道包含有效字幕';
+          statusMessage = autoEvaluationState.message;
+          refreshUI();
+          return;
+        }
+
+        // Step 5: Submit translation job
+        autoEvaluationState.status = 'submitting';
+        autoEvaluationState.message = `正在提交整集自动翻译 (${chosenTrack.label} -> 简体中文)...`;
+        statusMessage = autoEvaluationState.message;
+        refreshUI();
+
+        const endpoint = getApiEndpoint();
+        const token = getApiToken();
+        const provider = getSelectedProvider();
+        const model = getSelectedModel();
+        const effort = getSelectedEffort();
+        const targetLang = 'zh-Hans';
+        const fingerprint = await sha256Text(item.text);
+
+        const payload = {
+          schema: 'cue-job-request-v1',
+          videoId: curVid,
+          sourceFingerprint: fingerprint,
+          sourceLanguage: (chosenTrack.lang || 'ja').toLowerCase(),
+          targetLanguage: targetLang,
+          provider,
+          model,
+          effort,
+          overwrite: false, // Strictly false for auto translation
+          batchSize: 80,
+          concurrency: 3,
+          cues: rawCues.map(({ id, startSec, endSec, text }) => ({
+            id,
+            start: formatTimeVtt(startSec),
+            end: formatTimeVtt(endSec),
+            text: cleanSubtitleText(text)
+          }))
+        };
+
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'CueNativeTranslator'
+        };
+        if (token) headers['X-Cue-Token'] = token;
+
+        const resp = await fetch(`${endpoint}/jobs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          mode: 'cors'
+        });
+
+        if (curVid !== activeVideoId || curEpoch !== playbackEpoch || !getAutoTranslate()) {
+          console.log('[Cue] Discarding auto translation response for outdated episode or disabled switch', curVid);
+          return;
+        }
+
+        if (!resp.ok) {
+          const err = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${err}`);
+        }
+
+        const jobData = await resp.json();
+        isAutoCreatedJob = true;
+        activeMode = 'ai';
+        filename = `AI · 简体中文 · ${provider}/${model}(${effort}) [自动]`;
+
+        if (jobData.status === 'completed') {
+          applyTranslatedCues(rawCues, jobData.translations || [], curVid, curEpoch);
+          statusMessage = `自动翻译秒级完成（命中缓存，共 ${jobData.translations?.length || 0} 条）！`;
+          autoEvaluationState.status = 'completed';
+          refreshUI();
+          save();
+          update();
+          void fetchEpisodeLibrary(curVid, curEpoch);
+          return;
+        }
+
+        activeJobId = jobData.jobId;
+        currentJobStatus = jobData.progress || {
+          completedBatches: 0,
+          totalBatches: Math.ceil(rawCues.length / 80),
+          completedCues: 0,
+          totalCues: rawCues.length,
+          percent: 0,
+          elapsedSec: 0,
+          message: '自动任务已创建'
+        };
+        autoEvaluationState.status = 'translating';
+        refreshUI();
+        startPollingJob(activeJobId, rawCues, curVid, curEpoch);
+      } catch (e) {
+        if (curVid === activeVideoId && curEpoch === playbackEpoch) {
+          autoEvaluationState.status = 'failed';
+          autoEvaluationState.message = `自动翻译失败：${e.message || String(e)}`;
+          statusMessage = autoEvaluationState.message;
+          refreshUI();
+        }
+      }
+    })().finally(() => {
+      autoEvaluationRunning = false;
+      currentEvaluationPromise = null;
+    });
+
+    return currentEvaluationPromise;
+  }
+
+  function toggleAutoTranslate(enabled) {
+    setAutoTranslate(enabled);
+    if (!enabled) {
+      if (isAutoCreatedJob && activeJobId) {
+        cancelAiJob(true);
+        statusMessage = '已关闭自动翻译并取消自动任务';
+      }
+      autoEvaluationRunning = false;
+      currentEvaluationPromise = null;
+      autoEvaluationState.status = 'idle';
+    } else {
+      autoPausedForCurrentSession = false;
+      void evaluateAutoTranslation(true);
+    }
+    refreshUI();
   }
 
   // ---------------- AI Subtitle Workflow ----------------
   async function startAiTranslation() {
     activeMode = 'ai';
+    isAutoCreatedJob = false;
     source = ''; // Clear local file source
 
     if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) {
@@ -1971,7 +2467,7 @@
     }, 1000);
   }
 
-  function cancelAiJob() {
+  function cancelAiJob(isAutoCancel = false) {
     const jobToCancel = activeJobId;
     if (pollIntervalTimer) {
       clearInterval(pollIntervalTimer);
@@ -1979,6 +2475,9 @@
     }
     activeJobId = null;
     currentJobStatus = null;
+    if (!isAutoCancel) {
+      isAutoCreatedJob = false;
+    }
     if (jobToCancel) {
       try {
         const endpoint = getApiEndpoint();
@@ -2593,6 +3092,20 @@
           </div>
         </div>
 
+        <!-- Auto Translation Switch & Status -->
+        <div id="ai-auto-translate-box" class="section" style="margin-top:0;margin-bottom:10px;padding:8px 9px;background:#151619;border:1px solid var(--cue-border);border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-size:11px;font-weight:550;color:var(--cue-text);">
+              <input type="checkbox" id="chk-auto-translate" style="cursor:pointer;accent-color:#e50914;">
+              <span>自动翻译 (无中文字幕时自动执行)</span>
+            </label>
+            <span id="auto-translate-badge" style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已关闭</span>
+          </div>
+          <div id="auto-translate-target-label" style="font-size:9.5px;color:var(--cue-muted);margin-top:4px;">
+            目标语言：简体中文 (zh-Hans) · 优先级：有效缓存 > 日语 > 英语
+          </div>
+        </div>
+
         <!-- 0. Episode Version Library Card -->
         <div id="ai-library-box" hidden style="margin-bottom:10px;padding:8px 9px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.32);border-radius:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
@@ -2698,26 +3211,31 @@
         <div id="localFileName" class="file-name">支持本地拖拽或导入</div>
       </div>
 
-      <!-- COMMON SUBTITLE TIMING OFFSET (Shown in AI and Local mode) -->
-      <div id="section-timing-controls">
-        <div class="section">
-          <div class="section-head">
-            <div class="section-title">
-              ${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span>
-            </div>
-            <span id="offset" class="value">+0.0s</span>
-          </div>
-          <div class="offset-controls">
-            <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5</button>
-            <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1</button>
-            <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1</button>
-            <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5</button>
-          </div>
-        </div>
-      </div>
-
       <!-- MODE 3: STYLE MENU -->
       <div id="section-style-mode" hidden>
+        <!-- 0. Timing Offset Controls (Moved from Common to Style Tab) -->
+        <div id="section-timing-controls">
+          <div class="section" style="margin-top:0;">
+            <div class="section-head">
+              <div class="section-title">
+                ${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span id="offset" class="value">+0.0s</span>
+                <button id="btn-offset-reset" class="step-button" style="min-height:20px;padding:1px 6px;font-size:10px;" title="重置时间偏移为 0">重置</button>
+              </div>
+            </div>
+            <div class="offset-controls">
+              <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5</button>
+              <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1</button>
+              <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1</button>
+              <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
         <!-- 1. Bilingual Subtitles Toggle & Sub-style Presets -->
         <div class="section" style="margin-top:0;">
           <div class="section-head">
@@ -2925,7 +3443,18 @@
     $('section-local-mode').hidden = activeTab !== 'local';
     $('section-style-mode').hidden = activeTab !== 'style';
     if ($('section-timing-controls')) {
-      $('section-timing-controls').hidden = activeTab === 'style';
+      $('section-timing-controls').hidden = activeTab !== 'style';
+    }
+
+    // Auto Translate switch & badge
+    const autoOn = getAutoTranslate();
+    const chkAuto = $('chk-auto-translate');
+    if (chkAuto) chkAuto.checked = autoOn;
+    const badgeAuto = $('auto-translate-badge');
+    if (badgeAuto) {
+      badgeAuto.textContent = autoOn ? '已开启' : '已关闭';
+      badgeAuto.style.color = autoOn ? '#22c55e' : 'var(--cue-muted)';
+      badgeAuto.style.background = autoOn ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
     }
 
     // Episode Library UI Rendering
@@ -3226,6 +3755,9 @@
     refreshUI();
     save();
     recordActivity();
+    if (getAutoTranslate() && cues.length === 0 && !activeJobId && isCurrentVideoConfirmed()) {
+      void evaluateAutoTranslation();
+    }
   };
 
   $('btn-mode-local').onclick = () => {
@@ -3418,16 +3950,35 @@
   if ($('btn-cancel-ai')) {
     $('btn-cancel-ai').onclick = () => {
       cancelAiJob();
+      autoPausedForCurrentSession = true;
+      statusMessage = '任务已手动取消，本集暂停自动翻译';
       refreshUI();
       recordActivity();
     };
   }
 
-  // Timing Offset
-  $('minus5').onclick = () => adjustOffset(-0.5);
-  $('minus1').onclick = () => adjustOffset(-0.1);
-  $('plus1').onclick = () => adjustOffset(0.1);
-  $('plus5').onclick = () => adjustOffset(0.5);
+  // Auto Translate Switch
+  if ($('chk-auto-translate')) {
+    $('chk-auto-translate').onchange = (e) => {
+      toggleAutoTranslate(Boolean(e.target.checked));
+      recordActivity();
+    };
+  }
+
+  // Timing Offset (in Style Menu)
+  if ($('minus5')) $('minus5').onclick = () => adjustOffset(-0.5);
+  if ($('minus1')) $('minus1').onclick = () => adjustOffset(-0.1);
+  if ($('plus1')) $('plus1').onclick = () => adjustOffset(0.1);
+  if ($('plus5')) $('plus5').onclick = () => adjustOffset(0.5);
+  if ($('btn-offset-reset')) {
+    $('btn-offset-reset').onclick = () => {
+      offset = 0;
+      save();
+      refreshUI();
+      update();
+      recordActivity();
+    };
+  }
 
   // Font Scale
   $('small').onclick = () => adjustFont(-0.05);
@@ -3588,7 +4139,28 @@
       captureSelected,
       extractEpisodeMeta,
       save,
-      restore
+      restore,
+      // Stage 11 additions
+      getAutoTranslate,
+      setAutoTranslate,
+      toggleAutoTranslate,
+      evaluateAutoTranslation,
+      getAutoEvaluationState: () => autoEvaluationState,
+      isAutoCreatedJob: () => isAutoCreatedJob,
+      getOffset: () => offset,
+      adjustOffset,
+      getActiveTab: () => activeTab,
+      setActiveTab: (t) => { activeTab = t; refreshUI(); },
+      findBestCachedChineseVersion,
+      normalizeBcp47,
+      isChineseLang,
+      isZhHans,
+      isZhHant,
+      isJapaneseLang,
+      isEnglishLang,
+      isTrackNone,
+      isTrackForced,
+      isTrackSdh
     };
   }
 

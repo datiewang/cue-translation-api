@@ -1604,6 +1604,600 @@ def test_stage8_episode_switching_and_isolation():
     print("  [PASS] Episode context switching, epoch lifecycle & late network rejection 100% verified")
 
 
+def test_stage11_auto_translation_and_style_migration():
+    print("\n--- Test 20: Stage 11 - Auto Translation Decision & Timing Controls Migration ---")
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    # 1. Static code structure checks
+    assert "@version      0.3.5" in u_code, "Userscript @version must be 0.3.5"
+    assert "VERSION = '0.3.5'" in u_code, "Userscript VERSION constant must be 0.3.5"
+    assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
+    assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
+    assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
+    assert "function getAutoTranslate" in u_code, "getAutoTranslate function must exist"
+    assert "function setAutoTranslate" in u_code, "setAutoTranslate function must exist"
+    assert "function evaluateAutoTranslation" in u_code, "evaluateAutoTranslation function must exist"
+    assert "function findBestCachedChineseVersion" in u_code, "findBestCachedChineseVersion function must exist"
+    assert "function isChineseLang" in u_code, "isChineseLang function must exist"
+    assert "function isZhHans" in u_code, "isZhHans function must exist"
+    assert "function isZhHant" in u_code, "isZhHant function must exist"
+    assert "function isJapaneseLang" in u_code, "isJapaneseLang function must exist"
+    assert "function isEnglishLang" in u_code, "isEnglishLang function must exist"
+    assert "function isTrackNone" in u_code, "isTrackNone function must exist"
+    assert "function isTrackForced" in u_code, "isTrackForced function must exist"
+    assert "function isTrackSdh" in u_code, "isTrackSdh function must exist"
+    assert "overwrite: false" in u_code, "Auto translation submission must explicitly set overwrite: false"
+    assert 'id="section-timing-controls"' in u_code, "section-timing-controls must exist"
+
+    # Verify that section-timing-controls is located inside section-style-mode
+    style_idx = u_code.find('id="section-style-mode"')
+    timing_idx = u_code.find('id="section-timing-controls"')
+    assert style_idx != -1 and timing_idx != -1 and timing_idx > style_idx, (
+        "Timing controls must be migrated inside #section-style-mode"
+    )
+
+    node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
+    print("  [PASS] Static checks: v0.3.5, timing offset inside style page, auto-translate switch & helpers verified")
+
+    # 2. Node.js real production userscript behavior simulation
+    node_test_code = f"""
+    (async () => {{
+    const fs = require('fs');
+    const vm = require('vm');
+    const assert = require('assert');
+
+    const scriptPath = {json.dumps(script_path)};
+    const scriptCode = fs.readFileSync(scriptPath, 'utf-8');
+
+    const elements = {{}};
+    const mockElement = (id = '') => {{
+      if (id && elements[id]) return elements[id];
+      const el = {{
+        id,
+        style: {{}},
+        classList: {{
+          _set: new Set(),
+          add(c) {{ this._set.add(c); }},
+          remove(c) {{ this._set.delete(c); }},
+          toggle(c, v) {{
+            if (v === undefined) {{
+              if (this._set.has(c)) this._set.delete(c); else this._set.add(c);
+            }} else {{
+              if (v) this._set.add(c); else this._set.delete(c);
+            }}
+          }},
+          contains(c) {{ return this._set.has(c); }}
+        }},
+        appendChild() {{}},
+        removeChild() {{}},
+        replaceWith() {{}},
+        remove() {{}},
+        setAttribute() {{}},
+        getAttribute() {{ return ''; }},
+        querySelectorAll() {{ return []; }},
+        querySelector() {{ return null; }},
+        getElementById(childId) {{ return mockElement(childId); }},
+        addEventListener() {{}},
+        removeEventListener() {{}},
+        textContent: '',
+        innerHTML: '',
+        value: '',
+        checked: false,
+        hidden: false,
+        dataset: {{}},
+        attachShadow() {{ return shadowHost; }}
+      }};
+      if (id) elements[id] = el;
+      return el;
+    }};
+
+    const shadowHost = {{
+      getElementById(id) {{ return mockElement(id); }},
+      querySelectorAll() {{ return []; }}
+    }};
+
+    const storage = {{}};
+    let fetchResolves = [];
+    let jobSubmissions = [];
+    let libraryVersionsToReturn = [];
+    let libraryShouldFail = false;
+    let libraryFailStatus = 500;
+
+    const originalMockFetch = function(url, opts = {{}}) {{
+      if (url.includes('/models')) {{
+        return Promise.resolve({{
+          ok: true,
+          json: async () => ({{
+            providers: [
+              {{ id: 'agy', name: 'Antigravity', default_model: 'gemini-3.8-flash', models: [{{ id: 'gemini-3.8-flash', name: 'Flash', efforts: ['low'], default_effort: 'low' }}] }}
+            ]
+          }})
+        }});
+      }}
+      if (url.includes('/library')) {{
+        if (libraryShouldFail) {{
+          return Promise.resolve({{
+            ok: false,
+            status: libraryFailStatus,
+            text: async () => 'Library connection failed'
+          }});
+        }}
+        return Promise.resolve({{
+          ok: true,
+          json: async () => ({{
+            versions: libraryVersionsToReturn
+          }})
+        }});
+      }}
+      if (url.includes('/jobs') && opts.method === 'POST') {{
+        if (url.includes('/cancel')) {{
+          return Promise.resolve({{ ok: true, json: async () => ({{ status: 'cancelled' }}) }});
+        }}
+        const body = JSON.parse(opts.body || '{{}}');
+        jobSubmissions.push(body);
+        return Promise.resolve({{
+          ok: true,
+          json: async () => ({{
+            jobId: 'job_test_' + Date.now(),
+            status: 'running',
+            progress: {{ percent: 10, message: 'Translating...' }}
+          }})
+        }});
+      }}
+      if (url.includes('/jobs/')) {{
+        return Promise.resolve({{
+          ok: true,
+          json: async () => ({{
+            jobId: 'job_test_poll',
+            status: 'completed',
+            translations: [{{ id: 'c1', text: '自动翻译结果' }}],
+            progress: {{ percent: 100, message: 'Completed' }}
+          }})
+        }});
+      }}
+
+      return new Promise((resolve) => {{
+        fetchResolves.push({{
+          url,
+          deliver(customText) {{
+            resolve({{
+              ok: true,
+              url,
+              headers: {{
+                get(h) {{
+                  if (h.toLowerCase() === 'content-type') return 'text/vtt';
+                  if (h.toLowerCase() === 'content-length') return '100';
+                  return '';
+                }}
+              }},
+              clone() {{
+                return {{
+                  body: null,
+                  arrayBuffer: async () => new TextEncoder().encode(customText || 'WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nSub text')
+                }};
+              }}
+            }});
+          }}
+        }});
+      }});
+    }};
+
+    let playerMovieId = 80001001;
+    let currentTracks = [{{ trackId: 't1', bcp47: 'ja', displayName: 'Japanese' }}];
+
+    const ctx = {{
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 123,
+      clearInterval: () => {{}},
+      performance,
+      TextEncoder,
+      TextDecoder,
+      URL,
+      crypto: require('crypto').webcrypto,
+      DOMParser: class {{
+        parseFromString() {{
+          return {{
+            getElementsByTagName: () => [],
+            getElementsByTagNameNS: () => []
+          }};
+        }}
+      }},
+      location: {{ pathname: '/watch/80001001', href: 'https://www.netflix.com/watch/80001001' }},
+      history: {{ pushState() {{}}, replaceState() {{}} }},
+      localStorage: {{
+        getItem(k) {{ return storage[k] || null; }},
+        setItem(k, v) {{ storage[k] = String(v); }},
+        removeItem(k) {{ delete storage[k]; }}
+      }},
+      XMLHttpRequest: class {{
+        open() {{}}
+        send() {{}}
+      }},
+      fetch: originalMockFetch,
+      Reflect
+    }};
+
+    ctx.window = ctx;
+    ctx.document = {{
+      fullscreenElement: null,
+      body: mockElement('body'),
+      head: mockElement('head'),
+      createElement: (tag) => mockElement(tag),
+      getElementById: (id) => mockElement(id),
+      querySelector: () => mockElement(),
+      querySelectorAll: () => [],
+      addEventListener: () => {{}},
+      removeEventListener: () => {{}},
+      title: 'Netflix'
+    }};
+
+    ctx.window.netflix = {{
+      appContext: {{
+        state: {{
+          playerApp: {{
+            getAPI: () => ({{
+              videoPlayer: {{
+                getAllPlayerSessionIds: () => ['watch-' + playerMovieId],
+                getVideoPlayerBySessionId: () => ({{
+                  getMovieId: () => playerMovieId,
+                  getTimedTextTrackList: () => currentTracks,
+                  setTimedTextTrack: () => {{}}
+                }})
+              }}
+            }})
+          }}
+        }}
+      }},
+      player: {{
+        MediaSession: [
+          {{ trackId: 't1', urls: ['https://ipv4-c001.nflxvideo.net/track1.vtt'] }},
+          {{ trackId: 't-ja', urls: ['https://ipv4-c001.nflxvideo.net/track_ja.vtt'] }},
+          {{ trackId: 't-en', urls: ['https://ipv4-c001.nflxvideo.net/track_en.vtt'] }},
+          {{ trackId: 't-zh', urls: ['https://ipv4-c001.nflxvideo.net/track_zh.vtt'] }}
+        ]
+      }}
+    }};
+
+    vm.runInNewContext(scriptCode, ctx);
+    const t = ctx.window.__cueTestContext;
+    assert.ok(t, '__cueTestContext must be exported');
+
+    // ==========================================
+    // Scenario 1: Auto Translate Toggle Default & Persistence
+    // ==========================================
+    assert.strictEqual(t.getAutoTranslate(), false, 'Auto translate must be false by default');
+    t.toggleAutoTranslate(true);
+    assert.strictEqual(t.getAutoTranslate(), true, 'Auto translate must be true after toggle');
+    assert.strictEqual(storage['cue_auto_translate'], 'true', 'Must persist in localStorage');
+    t.toggleAutoTranslate(false);
+    assert.strictEqual(t.getAutoTranslate(), false);
+    assert.strictEqual(storage['cue_auto_translate'], 'false');
+
+    // ==========================================
+    // Scenario 2: Style Tab Migration & Timing Controls
+    // ==========================================
+    t.setActiveTab('ai');
+    assert.strictEqual(elements['section-timing-controls'].hidden, true, 'Timing controls must be hidden in AI tab');
+    t.setActiveTab('local');
+    assert.strictEqual(elements['section-timing-controls'].hidden, true, 'Timing controls must be hidden in Local tab');
+    t.setActiveTab('style');
+    assert.strictEqual(elements['section-timing-controls'].hidden, false, 'Timing controls must be visible in Style tab');
+
+    // Timing offset adjustments & reset
+    t.adjustOffset(0.5);
+    assert.strictEqual(t.getOffset(), 0.5);
+    t.adjustOffset(-0.1);
+    assert.strictEqual(t.getOffset(), 0.4);
+    elements['btn-offset-reset'].onclick();
+    assert.strictEqual(t.getOffset(), 0, 'Offset reset button must set offset to 0');
+
+    // Switching to style tab does not change activeMode
+    t.setActiveTab('ai');
+    t.setActiveTab('style');
+    assert.strictEqual(ctx.window.__cueTestContext.getActiveTab(), 'style');
+
+    // ==========================================
+    // Scenario 3: Language & Track Classification Helpers
+    // ==========================================
+    assert.strictEqual(t.normalizeBcp47('ZH_HANS'), 'zh-hans');
+    assert.strictEqual(t.isChineseLang('zh-CN'), true);
+    assert.strictEqual(t.isChineseLang('zh'), true);
+    assert.strictEqual(t.isChineseLang('unknown', 'Chinese [CC]'), true);
+    assert.strictEqual(t.isChineseLang('ja'), false);
+
+    assert.strictEqual(t.isZhHans('zh-Hans'), true);
+    assert.strictEqual(t.isZhHans('zh-CN'), true);
+    assert.strictEqual(t.isZhHans('zh-TW'), false);
+
+    assert.strictEqual(t.isZhHant('zh-Hant'), true);
+    assert.strictEqual(t.isZhHant('zh-TW'), true);
+    assert.strictEqual(t.isZhHant('zh-Hans'), false);
+
+    assert.strictEqual(t.isJapaneseLang('ja-JP'), true);
+    assert.strictEqual(t.isEnglishLang('en-US'), true);
+
+    // Forced vs full tracks
+    assert.strictEqual(t.isTrackForced({{ raw: {{ isForced: true }} }}), true);
+    assert.strictEqual(t.isTrackForced({{ label: 'Japanese [Forced]' }}), true);
+    assert.strictEqual(t.isTrackForced({{ label: 'Chinese 叙事' }}), true);
+    assert.strictEqual(t.isTrackForced({{ raw: {{}} }}), false);
+
+    // SDH tracks
+    assert.strictEqual(t.isTrackSdh({{ raw: {{ isSDH: true }} }}), true);
+    assert.strictEqual(t.isTrackSdh({{ label: 'English [CC]' }}), true);
+    assert.strictEqual(t.isTrackSdh({{ raw: {{}} }}), false);
+
+    // ==========================================
+    // Scenario 4: Cache Hit Priority (Zero New Translations)
+    // ==========================================
+    const vid4 = '80002001';
+    const versionsSample = [
+      {{ versionId: 'v_en', videoId: vid4, targetLanguage: 'en', model: 'agy/gemini-3.8-flash(low)', cues: [{{ id: 'c1', text: 'En' }}] }},
+      {{ versionId: 'v_hant', videoId: vid4, targetLanguage: 'zh-Hant', model: 'agy/gemini-3.8-flash(low)', createdAt: '2026-11-01 10:00:00', cues: [{{ id: 'c1', text: '繁中' }}] }},
+      {{ versionId: 'v_hans_other', videoId: vid4, targetLanguage: 'zh-Hans', model: 'claude/sonnet(low)', createdAt: '2026-11-02 10:00:00', cues: [{{ id: 'c1', text: '简中其他' }}] }},
+      {{ versionId: 'v_hans_match', videoId: vid4, targetLanguage: 'zh-Hans', model: 'gemini-3.8-flash-low', provider: 'agy', modelBase: 'gemini-3.8-flash', effort: 'low', createdAt: '2026-11-03 10:00:00', cues: [{{ id: 'c1', text: '简中匹配' }}] }}
+    ];
+
+    // Test findBestCachedChineseVersion priority
+    const best1 = t.findBestCachedChineseVersion(versionsSample, vid4);
+    assert.strictEqual(best1.versionId, 'v_hans_match', 'Must prioritize matching model zh-Hans');
+
+    const best2 = t.findBestCachedChineseVersion(versionsSample.filter(v => v.versionId !== 'v_hans_match'), vid4);
+    assert.strictEqual(best2.versionId, 'v_hans_other', 'Must fallback to latest zh-Hans');
+
+    const best3 = t.findBestCachedChineseVersion(versionsSample.filter(v => !v.versionId.includes('hans')), vid4);
+    assert.strictEqual(best3.versionId, 'v_hant', 'Must fallback to zh-Hant');
+
+    const best4 = t.findBestCachedChineseVersion([versionsSample[0]], vid4);
+    assert.strictEqual(best4, null, 'Non-Chinese version must not be selected');
+
+    // Test unverified attribution / corrupt cues rejection
+    const unverifiedVer = {{ versionId: 'v_bad', videoId: vid4, targetLanguage: 'zh-Hans', attribution: 'unverified', cues: [{{ id: 'c1', text: 'test' }}] }};
+    assert.strictEqual(t.findBestCachedChineseVersion([unverifiedVer], vid4), null, 'Unverified attribution must be rejected');
+
+    const corruptVer = {{ versionId: 'v_corrupt', videoId: vid4, targetLanguage: 'zh-Hans', cues: [] }};
+    assert.strictEqual(t.findBestCachedChineseVersion([corruptVer], vid4), null, 'Corrupt/empty cues must be rejected');
+
+    // Live Auto Evaluation Cache Hit Execution
+    t.setAutoTranslate(true);
+    ctx.location.pathname = `/watch/${{vid4}}`;
+    playerMovieId = Number(vid4);
+    libraryVersionsToReturn = versionsSample;
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    await t.evaluateAutoTranslation(true);
+    assert.strictEqual(jobSubmissions.length, 0, 'ZERO new translation jobs must be submitted on cache hit');
+    assert.strictEqual(t.getCues().length, 1, 'Cues must be loaded from cache');
+    assert.strictEqual(t.getCues()[0].text, '简中匹配');
+    assert.strictEqual(t.getAutoEvaluationState().status, 'cached');
+
+    // ==========================================
+    // Scenario 5: Complete Native Chinese Track Present (Zero New Translations)
+    // ==========================================
+    const vid5 = '80002002';
+    ctx.location.pathname = `/watch/${{vid5}}`;
+    playerMovieId = Number(vid5);
+    libraryVersionsToReturn = []; // No cache
+    currentTracks = [
+      {{ trackId: 't-zh-full', bcp47: 'zh-CN', displayName: 'Chinese (Simplified)' }},
+      {{ trackId: 't-ja-full', bcp47: 'ja', displayName: 'Japanese' }}
+    ];
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    await t.evaluateAutoTranslation(true);
+    assert.strictEqual(jobSubmissions.length, 0, 'ZERO new translation jobs when complete Chinese track exists');
+    assert.strictEqual(t.getAutoEvaluationState().status, 'no_chinese_needed');
+    assert.ok(elements['status'].textContent.includes('已有中文字幕，无需自动翻译'));
+
+    // ==========================================
+    // Scenario 6: Forced-only Chinese track does NOT block translation
+    // ==========================================
+    const vid6 = '80002003';
+    ctx.location.pathname = `/watch/${{vid6}}`;
+    playerMovieId = Number(vid6);
+    libraryVersionsToReturn = [];
+    currentTracks = [
+      {{ trackId: 't-zh-forced', bcp47: 'zh-CN', displayName: 'Chinese [Forced]', isForced: true }},
+      {{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}
+    ];
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    // Deliver the subtitle URL fetch
+    const evalPromise6 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req6 = fetchResolves[fetchResolves.length - 1];
+    req6.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nJapanese speech');
+    await evalPromise6;
+
+    assert.strictEqual(jobSubmissions.length, 1, 'Forced-only Chinese must NOT block auto translation of Japanese');
+    assert.strictEqual(jobSubmissions[0].sourceLanguage, 'ja');
+    assert.strictEqual(jobSubmissions[0].targetLanguage, 'zh-Hans');
+    assert.strictEqual(jobSubmissions[0].overwrite, false, 'Auto translation must have overwrite: false');
+
+    // ==========================================
+    // Scenario 7: Japanese vs English Track Priority (JA > EN, Non-SDH > SDH)
+    // ==========================================
+    const vid7 = '80002004';
+    ctx.location.pathname = `/watch/${{vid7}}`;
+    playerMovieId = Number(vid7);
+    libraryVersionsToReturn = [];
+    currentTracks = [
+      {{ trackId: 't-en', bcp47: 'en', displayName: 'English' }},
+      {{ trackId: 't-ja-sdh', bcp47: 'ja', displayName: 'Japanese [CC]', isSDH: true }},
+      {{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}
+    ];
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    const evalPromise7 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req7 = fetchResolves[fetchResolves.length - 1];
+    req7.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nKonichiwa');
+    await evalPromise7;
+
+    assert.strictEqual(jobSubmissions.length, 1);
+    assert.strictEqual(jobSubmissions[0].sourceLanguage, 'ja', 'Must select JA over EN');
+
+    // When only EN is present
+    const vid7b = '80002005';
+    ctx.location.pathname = `/watch/${{vid7b}}`;
+    playerMovieId = Number(vid7b);
+    currentTracks = [
+      {{ trackId: 't-en', bcp47: 'en', displayName: 'English' }}
+    ];
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    const evalPromise7b = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req7b = fetchResolves[fetchResolves.length - 1];
+    req7b.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nHello');
+    await evalPromise7b;
+
+    assert.strictEqual(jobSubmissions.length, 1);
+    assert.strictEqual(jobSubmissions[0].sourceLanguage, 'en', 'Must select EN when only EN present');
+
+    // When neither JA nor EN present
+    const vid7c = '80002006';
+    ctx.location.pathname = `/watch/${{vid7c}}`;
+    playerMovieId = Number(vid7c);
+    currentTracks = [
+      {{ trackId: 't-ko', bcp47: 'ko', displayName: 'Korean' }}
+    ];
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    await t.evaluateAutoTranslation(true);
+    assert.strictEqual(jobSubmissions.length, 0, 'Must NOT submit job when neither JA nor EN present');
+    assert.strictEqual(t.getAutoEvaluationState().status, 'no_source');
+
+    // ==========================================
+    // Scenario 8: Toggle OFF Cancels Auto Job, Preserves Subtitles
+    // ==========================================
+    const vid8 = '80002007';
+    ctx.location.pathname = `/watch/${{vid8}}`;
+    playerMovieId = Number(vid8);
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    t.syncPlaybackContext();
+
+    // Set initial cues
+    t.setCues([{{ id: 'c1', text: '已加载的字幕' }}]);
+    const evalPromise8 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req8 = fetchResolves[fetchResolves.length - 1];
+    req8.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nTest');
+    await evalPromise8;
+
+    assert.ok(t.isAutoCreatedJob(), 'Job must be marked as auto created');
+    t.toggleAutoTranslate(false);
+    assert.strictEqual(t.getCues().length, 1, 'Subtitles must be preserved when toggle is turned off');
+    assert.strictEqual(t.getCues()[0].text, '已加载的字幕');
+
+    // ==========================================
+    // Scenario 9: Local Subtitle Mode Precedence
+    // ==========================================
+    t.toggleAutoTranslate(true);
+    ctx.location.pathname = '/watch/80002008';
+    playerMovieId = 80002008;
+    t.syncPlaybackContext();
+
+    // Switch to local mode
+    elements['btn-mode-local'].onclick();
+    jobSubmissions = [];
+    await t.evaluateAutoTranslation();
+    assert.strictEqual(jobSubmissions.length, 0, 'Auto translation must yield control in local mode');
+
+    // ==========================================
+    // Scenario 10: Network/Auth Failure on Library Query
+    // ==========================================
+    elements['btn-mode-ai'].onclick();
+    const vid10 = '80002009';
+    ctx.location.pathname = `/watch/${{vid10}}`;
+    playerMovieId = Number(vid10);
+    libraryShouldFail = true;
+    libraryFailStatus = 401;
+    jobSubmissions = [];
+    t.syncPlaybackContext();
+
+    await t.evaluateAutoTranslation(true);
+    assert.strictEqual(jobSubmissions.length, 0, 'Must not treat network/auth failure as no cache');
+    assert.strictEqual(t.getAutoEvaluationState().status, 'failed');
+    assert.ok(t.getAutoEvaluationState().message.includes('版本库连接异常'));
+
+    // ==========================================
+    // Scenario 11: Manual Cancel Pauses Auto Restart in Current Session
+    // ==========================================
+    const vid11 = '80002010';
+    ctx.location.pathname = `/watch/${{vid11}}`;
+    playerMovieId = Number(vid11);
+    libraryShouldFail = false;
+    libraryVersionsToReturn = [];
+    currentTracks = [{{ trackId: 't-ja', bcp47: 'ja', displayName: 'Japanese' }}];
+    t.syncPlaybackContext();
+
+    const evalPromise11 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req11 = fetchResolves[fetchResolves.length - 1];
+    req11.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nDialogue');
+    await evalPromise11;
+
+    // Now manual cancel
+    elements['btn-cancel-ai'].onclick();
+    jobSubmissions = [];
+    // Next automatic evaluation should be paused for this session
+    await t.evaluateAutoTranslation();
+    assert.strictEqual(jobSubmissions.length, 0, 'Auto translation must stay paused after manual cancel in current session');
+
+    // ==========================================
+    // Scenario 12: Rapid A -> B -> A Switching Lifecycle Protection
+    // ==========================================
+    const vid12A = '80002011';
+    ctx.location.pathname = `/watch/${{vid12A}}`;
+    playerMovieId = Number(vid12A);
+    t.syncPlaybackContext();
+    const epochA1 = t.getPlaybackEpoch();
+
+    const evalPromise12 = t.evaluateAutoTranslation(true);
+    await new Promise(r => setTimeout(r, 20));
+    const req12 = fetchResolves[fetchResolves.length - 1];
+
+    // Rapidly switch to B
+    ctx.location.pathname = '/watch/80002012';
+    playerMovieId = 80002012;
+    t.syncPlaybackContext();
+
+    // Rapidly switch back to A (new epoch!)
+    ctx.location.pathname = `/watch/${{vid12A}}`;
+    playerMovieId = Number(vid12A);
+    t.syncPlaybackContext();
+    const epochA2 = t.getPlaybackEpoch();
+    assert.ok(epochA2 > epochA1, 'Epoch must increment on re-entering A');
+
+    // Late response from epochA1 delivers now
+    req12.deliver('WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nOld A1 text');
+    await evalPromise12;
+
+    // Verify that the delayed response did not write to epochA2
+    assert.strictEqual(t.getCues().length, 0, 'Late auto translation response from earlier epoch must be dropped');
+
+    console.log('NODE_STAGE11_ALL_SCENARIOS_PASSED');
+    }})().catch(e => {{ console.error(e); process.exit(1); }});
+    """
+
+    res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node stage 11 test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "NODE_STAGE11_ALL_SCENARIOS_PASSED" in res.stdout
+    print("  [PASS] Auto translation decision logic, cache priority, track selection & style migration 100% verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -1625,8 +2219,9 @@ def main():
         test_stage7_codex_schema_and_style_menu()
         test_stage8_fast_batch_progress_and_userscript()
         test_stage8_episode_switching_and_isolation()
+        test_stage11_auto_translation_and_style_migration()
         print("\n==========================================")
-        print("🎉 ALL 19 TESTS PASSED SUCCESSFULLY! (19/19)")
+        print("🎉 ALL 20 TESTS PASSED SUCCESSFULLY! (20/20)")
         print("==========================================")
         return 0
     except Exception as e:
