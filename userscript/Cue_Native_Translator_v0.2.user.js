@@ -57,7 +57,10 @@
   // ===== Shared Subtitle State =====
   let activeMode = 'ai'; // 'local' | 'ai'
   let activeTab = 'ai'; // 'ai' | 'local' | 'style'
+  let activeVideoId = '';
   let activeKey = '';
+  let playbackEpoch = 0;
+  let currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '', displaySub: '' };
   let cues = []; // Global shared cues array for #caption rendering
   let source = '';
   let filename = '';
@@ -387,22 +390,149 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[c]);
 
-  // ===== Watch Key & Storage =====
-  function getKey() {
+  // ===== Watch Key, Episode Context & Storage =====
+  function detectCurrentVideoId() {
     const m = location.pathname.match(/^\/watch\/(\d+)/);
-    return m ? m[1] : 'default';
+    if (m && m[1]) return m[1];
+    try {
+      const p = getPlayer();
+      const mid = p?.getMovieId?.();
+      if (mid && /^\d+$/.test(String(mid))) return String(mid);
+    } catch {}
+    return null;
+  }
+
+  function getKey() {
+    return activeVideoId || detectCurrentVideoId() || '';
+  }
+
+  function extractEpisodeMeta() {
+    let showTitle = '';
+    let epTitle = '';
+
+    const titleContainers = [
+      '[data-uia="video-title"]',
+      '.video-title',
+      '.watch-video--bottom-controls-container .video-title',
+      '.PlayerControlsNeo__layout .video-title',
+      '.ellipsize-text'
+    ];
+    for (const sel of titleContainers) {
+      const container = document.querySelector(sel);
+      if (container) {
+        const h4 = container.querySelector('h4, [data-uia*="title"]');
+        const span = container.querySelector('span, [data-uia*="episode"]');
+        if (h4 && h4.textContent.trim()) {
+          showTitle = h4.textContent.trim();
+        }
+        if (span && span.textContent.trim()) {
+          epTitle = span.textContent.trim();
+        }
+        if (showTitle || epTitle) break;
+        const text = container.textContent.trim();
+        if (text) {
+          showTitle = text;
+          break;
+        }
+      }
+    }
+
+    if (!showTitle && document.title) {
+      const dt = document.title.replace(/\s*\|\s*Netflix\s*$/i, '').trim();
+      if (dt && dt !== 'Netflix') {
+        showTitle = dt;
+      }
+    }
+
+    const vid = activeVideoId || detectCurrentVideoId();
+    let displayTitle = showTitle || (vid ? `视频 ID: ${vid}` : '未在播放');
+    let displaySub = epTitle ? epTitle : (vid ? `ID: ${vid}` : '请进入 Netflix 播放页');
+
+    return {
+      showTitle,
+      epTitle,
+      displayTitle,
+      displaySub
+    };
+  }
+
+  function syncPlaybackContext(force = false) {
+    const curVid = detectCurrentVideoId();
+    const isWatch = /^\/watch\/\d+/.test(location.pathname);
+
+    if (!curVid || !isWatch) {
+      if (activeVideoId || force) {
+        playbackEpoch++;
+        cancelAiJob();
+        activeVideoId = '';
+        activeKey = '';
+        cues = [];
+        source = '';
+        filename = '';
+        lastText = '';
+        capturedEntries.length = 0;
+        capturedHashes.clear();
+        selectedEntryId = '';
+        episodeVersions = [];
+        if (shadow) {
+          const cap = shadow.getElementById('caption');
+          if (cap) cap.textContent = '';
+        }
+        currentEpisodeMeta = { showTitle: '', epTitle: '', displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
+        refreshUI();
+      }
+      return;
+    }
+
+    if (curVid !== activeVideoId) {
+      playbackEpoch++;
+      const currentEpoch = playbackEpoch;
+      cancelAiJob();
+
+      activeVideoId = curVid;
+      activeKey = curVid;
+      cues = [];
+      source = '';
+      filename = '';
+      lastText = '';
+      capturedEntries.length = 0;
+      capturedHashes.clear();
+      selectedEntryId = '';
+      episodeVersions = [];
+      if (shadow) {
+        const cap = shadow.getElementById('caption');
+        if (cap) cap.textContent = '';
+      }
+
+      currentEpisodeMeta = extractEpisodeMeta();
+      restore(curVid);
+      void fetchEpisodeLibrary(curVid, currentEpoch);
+      refreshUI();
+    } else {
+      if (force || !currentEpisodeMeta.showTitle || !currentEpisodeMeta.epTitle) {
+        const newMeta = extractEpisodeMeta();
+        if (force || newMeta.showTitle !== currentEpisodeMeta.showTitle || newMeta.epTitle !== currentEpisodeMeta.epTitle) {
+          currentEpisodeMeta = newMeta;
+        }
+      }
+      if (force) {
+        void fetchEpisodeLibrary(curVid, playbackEpoch);
+      }
+      refreshUI();
+    }
   }
 
   function save() {
-    if (!activeKey) return;
+    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) return;
     try {
-      const key = PREFIX + activeKey;
+      const key = PREFIX + activeVideoId;
       if (!source && !cues.length) {
         localStorage.removeItem(key);
         return;
       }
       const toSave = {
         activeMode,
+        videoId: activeVideoId,
         source: activeMode === 'local' ? source : '',
         filename,
         offset,
@@ -422,17 +552,19 @@
     }
   }
 
-  function restore() {
+  function restore(vid) {
+    const targetVid = vid || activeVideoId;
     cues = [];
     source = '';
     filename = '';
     offset = 0;
     fontScale = 1;
     statusMessage = '';
+    if (!targetVid || !/^\d+$/.test(String(targetVid))) return;
 
     try {
-      const saved = JSON.parse(localStorage.getItem(PREFIX + activeKey) || 'null');
-      if (saved) {
+      const saved = JSON.parse(localStorage.getItem(PREFIX + targetVid) || 'null');
+      if (saved && (!saved.videoId || String(saved.videoId) === String(targetVid))) {
         activeMode = saved.activeMode || 'ai';
         source = saved.source || '';
         filename = saved.filename || '';
@@ -741,12 +873,7 @@
   function update() {
     ensureMounted();
 
-    const key = getKey();
-    if (key !== activeKey) {
-      activeKey = key;
-      restore();
-      void fetchEpisodeLibrary(key);
-    }
+    syncPlaybackContext();
 
     const video = getVideo();
     purgeLegacyTracks(video);
@@ -958,11 +1085,14 @@
     return 0;
   }
 
-  function storeCapturedEntry(raw, bytes, sourceLabel) {
+  function storeCapturedEntry(raw, bytes, sourceLabel, boundVideoId, boundEpoch) {
+    const vid = boundVideoId || activeVideoId;
+    const ep = boundEpoch ?? playbackEpoch;
+    if (!vid || vid !== activeVideoId || ep !== playbackEpoch) return null;
     if (!bytes || !bytes.length || bytes.length > MAX_BYTES) return null;
     const kind = classifySubtitles(bytes);
     if (!kind) return null;
-    const signature = hashBytes(bytes);
+    const signature = `${vid}-${hashBytes(bytes)}`;
     const already = capturedEntries.find((e) => e.signature === signature);
     if (already) return already;
     if (capturedHashes.has(signature)) return null;
@@ -974,6 +1104,8 @@
     }
     const entry = {
       id: `${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      videoId: vid,
+      epoch: ep,
       signature, bytes, type: kind.type, ext: kind.ext, text: kind.text,
       count: countCueMarkers(kind.type, kind.text),
       source: sourceLabel || 'network', host: safeHost(raw)
@@ -1015,13 +1147,18 @@
 
   function observeFetch(response, requestUrl, sourceLabel = 'fetch') {
     try {
+      const boundVid = activeVideoId;
+      const boundEp = playbackEpoch;
+      if (!boundVid) return;
       const raw = response.url || requestUrl;
       const ct = response.headers?.get('content-type') || '';
       const length = response.headers?.get('content-length') || '';
       if (!response.ok || !shouldInspect(raw, ct, length)) return;
       requestMatches++;
       void readLimitedResponse(response).then((bytes) => {
-        if (bytes) storeCapturedEntry(raw, bytes, sourceLabel);
+        if (bytes && boundVid === activeVideoId && boundEp === playbackEpoch) {
+          storeCapturedEntry(raw, bytes, sourceLabel, boundVid, boundEp);
+        }
       }).catch(() => { captureErrors++; });
     } catch { captureErrors++; }
   }
@@ -1039,14 +1176,19 @@
 
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     this.__cueProbeUrl = String(url || '');
+    this.__cueVideoId = activeVideoId;
+    this.__cueEpoch = playbackEpoch;
     return Reflect.apply(xhrOpen, this, [method, url, ...rest]);
   };
   XMLHttpRequest.prototype.send = function (...args) {
     const requestUrl = this.__cueProbeUrl;
-    if (isNetflixResource(requestUrl)) {
+    const boundVid = this.__cueVideoId || activeVideoId;
+    const boundEp = this.__cueEpoch ?? playbackEpoch;
+    if (isNetflixResource(requestUrl) && boundVid) {
       this.addEventListener('loadend', () => {
         try {
           if (this.status < 200 || this.status >= 300) return;
+          if (boundVid !== activeVideoId || boundEp !== playbackEpoch) return;
           const ct = this.getResponseHeader('content-type') || '';
           const length = this.getResponseHeader('content-length') || '';
           if (!shouldInspect(this.responseURL || requestUrl, ct, length)) return;
@@ -1055,12 +1197,14 @@
           if (type === '' || type === 'text') {
             const text = this.responseText;
             if (text.length > MAX_BYTES) return;
-            storeCapturedEntry(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR');
+            storeCapturedEntry(this.responseURL || requestUrl, new TextEncoder().encode(text), 'XHR', boundVid, boundEp);
           } else if (type === 'arraybuffer' && this.response?.byteLength <= MAX_BYTES) {
-            storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR');
+            storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(this.response), 'XHR', boundVid, boundEp);
           } else if (type === 'blob' && this.response?.size <= MAX_BYTES) {
             void this.response.arrayBuffer().then((buffer) => {
-              storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR');
+              if (boundVid === activeVideoId && boundEp === playbackEpoch) {
+                storeCapturedEntry(this.responseURL || requestUrl, new Uint8Array(buffer), 'XHR', boundVid, boundEp);
+              }
             }).catch(() => { captureErrors++; });
           }
         } catch { captureErrors++; }
@@ -1132,6 +1276,13 @@
   }
 
   async function captureSelected() {
+    if (!activeVideoId) {
+      statusMessage = '未在播放状态或未检测到剧集 ID，请确认位于 Netflix 播放页。';
+      refreshUI();
+      return;
+    }
+    const curVid = activeVideoId;
+    const curEp = playbackEpoch;
     const tracks = getTracks();
     const track = tracks.find((t) => t.id === activeTrackId) || tracks[0];
     if (!track) {
@@ -1154,7 +1305,11 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await readLimitedResponse(resp);
       if (!bytes) throw new Error('字幕流读取失败');
-      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`);
+      if (curVid !== activeVideoId || curEp !== playbackEpoch) {
+        console.log('[Cue] Discarding captured track for outdated episode', curVid);
+        return;
+      }
+      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`, curVid, curEp);
       if (!item) {
         statusMessage = '地址已找到，但返回内容不是可识别的字幕。';
       } else {
@@ -1162,14 +1317,17 @@
         statusMessage = `成功获取 ${track.label} (${item.type}，共 ${item.count} 条字幕)！`;
       }
     } catch (e) {
-      statusMessage = `字幕获取失败：${e?.message || String(e)}`;
-      captureErrors++;
+      if (curVid === activeVideoId && curEp === playbackEpoch) {
+        statusMessage = `字幕获取失败：${e?.message || String(e)}`;
+        captureErrors++;
+      }
     }
     refreshUI();
   }
 
   function downloadSourceFile() {
-    const entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+    const curEntries = capturedEntries.filter((e) => e.videoId === activeVideoId);
+    const entry = curEntries.find((e) => e.id === selectedEntryId) || curEntries[curEntries.length - 1];
     if (!entry || !entry.text) {
       statusMessage = '当前无选中的原生源字幕可下载。';
       refreshUI();
@@ -1179,7 +1337,7 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `source-${getKey()}-${entry.id}.${entry.ext || 'xml'}`;
+    a.download = `source-${activeVideoId || 'netflix'}-${entry.id}.${entry.ext || 'xml'}`;
     (document.body || document.documentElement).appendChild(a);
     a.click();
     a.remove();
@@ -1289,11 +1447,12 @@
     });
   }
 
-  async function fetchEpisodeLibrary(videoId) {
-    if (!videoId || videoId === 'default') {
-      videoId = getKey();
+  async function fetchEpisodeLibrary(videoId, expectedEpoch) {
+    if (!videoId || !/^\d+$/.test(String(videoId))) {
+      videoId = activeVideoId;
     }
-    if (!videoId || videoId === 'default') return;
+    if (!videoId || !/^\d+$/.test(String(videoId))) return;
+    const epochAtStart = expectedEpoch ?? playbackEpoch;
 
     const endpoint = getApiEndpoint();
     const token = getApiToken();
@@ -1322,16 +1481,21 @@
       console.warn('[Cue] fetchEpisodeLibrary remote failed, using local mirror:', e);
     }
 
+    if (videoId !== activeVideoId || epochAtStart !== playbackEpoch) {
+      console.log('[Cue] Discarding library response for outdated episode', videoId);
+      return;
+    }
+
     const map = new Map();
     for (const v of localVersions) {
       if (!v) continue;
       const k = `${v.targetLanguage || 'zh-Hans'}::${v.model || v.displayModel}`;
-      map.set(k, v);
+      map.set(k, { ...v, videoId });
     }
     for (const v of remoteVersions) {
       if (!v) continue;
       const k = `${v.targetLanguage || 'zh-Hans'}::${v.model || v.displayModel}`;
-      map.set(k, v);
+      map.set(k, { ...v, videoId });
     }
 
     const merged = Array.from(map.values()).sort((a, b) => {
@@ -1352,6 +1516,11 @@
   function applyLibraryVersion(ver) {
     if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) {
       statusMessage = '该版本无可用字幕数据';
+      refreshUI();
+      return;
+    }
+    if (ver.videoId && String(ver.videoId) !== String(activeVideoId)) {
+      statusMessage = `版本不匹配：所选版本属于剧集 ${ver.videoId}，当前正在播放 ${activeVideoId}`;
       refreshUI();
       return;
     }
@@ -1377,18 +1546,29 @@
     activeMode = 'ai';
     source = ''; // Clear local file source
 
-    let entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) {
+      statusMessage = '未检测到有效的正在播放剧集 ID，请确认位于 Netflix 播放页。';
+      refreshUI();
+      return;
+    }
+
+    const curVid = activeVideoId;
+    const curEpoch = playbackEpoch;
+
+    const currentEntries = capturedEntries.filter((e) => e.videoId === curVid && e.epoch === curEpoch);
+    let entry = currentEntries.find((e) => e.id === selectedEntryId) || currentEntries[currentEntries.length - 1];
     if (!entry) {
       if (activeTrackId || getTracks().length > 0) {
-        statusMessage = '正在自动抓取所选原生字幕轨道…';
+        statusMessage = '正在自动抓取当前集原生字幕轨道…';
         refreshUI();
         await captureSelected();
-        entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+        const refreshed = capturedEntries.filter((e) => e.videoId === curVid && e.epoch === curEpoch);
+        entry = refreshed.find((e) => e.id === selectedEntryId) || refreshed[refreshed.length - 1];
       }
     }
 
-    if (!entry) {
-      statusMessage = '请先开启 Netflix 原生字幕播放数秒，或选择轨道点击「抓取所选轨道」。';
+    if (!entry || entry.videoId !== curVid) {
+      statusMessage = '当前集尚未捕获到有效原生字幕，请先播放原生字幕数秒或点击「抓取所选轨道」。';
       refreshUI();
       return;
     }
@@ -1425,7 +1605,7 @@
 
     const payload = {
       schema: 'cue-job-request-v1',
-      videoId: getKey() || 'unknown',
+      videoId: curVid,
       sourceFingerprint: fingerprint,
       sourceLanguage: srcLang,
       targetLanguage: targetLang,
@@ -1457,6 +1637,11 @@
         mode: 'cors'
       });
 
+      if (curVid !== activeVideoId || curEpoch !== playbackEpoch) {
+        console.log('[Cue] Discarding translation job response for outdated episode', curVid);
+        return;
+      }
+
       if (!resp.ok) {
         const err = await resp.text();
         throw new Error(`HTTP ${resp.status}: ${err}`);
@@ -1475,23 +1660,29 @@
       };
 
       if (jobData.status === 'completed') {
-        applyTranslatedCues(rawCues, jobData.translations || []);
+        applyTranslatedCues(rawCues, jobData.translations || [], curVid);
         statusMessage = `翻译秒级完成（命中缓存，共 ${jobData.translations?.length || 0} 条）！`;
         refreshUI();
         save();
         update();
-        void fetchEpisodeLibrary(getKey());
+        void fetchEpisodeLibrary(curVid, curEpoch);
         return;
       }
 
-      startPollingJob(activeJobId, rawCues);
+      startPollingJob(activeJobId, rawCues, curVid, curEpoch);
     } catch (e) {
-      statusMessage = `提交任务失败：${e.message || String(e)}`;
-      refreshUI();
+      if (curVid === activeVideoId && curEpoch === playbackEpoch) {
+        statusMessage = `提交任务失败：${e.message || String(e)}`;
+        refreshUI();
+      }
     }
   }
 
-  function applyTranslatedCues(rawCues, translations) {
+  function applyTranslatedCues(rawCues, translations, boundVideoId) {
+    if (boundVideoId && String(boundVideoId) !== String(activeVideoId)) {
+      console.warn('[Cue] Refusing to apply subtitles from video', boundVideoId, 'to current video', activeVideoId);
+      return;
+    }
     const map = {};
     for (const item of translations) {
       map[item.id] = cleanSubtitleText(item.text);
@@ -1501,20 +1692,33 @@
       text: map[c.id] || cleanSubtitleText(c.text),
       origText: cleanSubtitleText(c.origText || c.text)
     }));
-    translatedResult = { translations };
+    translatedResult = { translations, videoId: boundVideoId || activeVideoId };
   }
 
-  function startPollingJob(jobId, rawCues) {
+  function startPollingJob(jobId, rawCues, expectedVideoId, expectedEpoch) {
     if (pollIntervalTimer) clearInterval(pollIntervalTimer);
     const endpoint = getApiEndpoint();
     const token = getApiToken();
+    const vidAtStart = expectedVideoId || activeVideoId;
+    const epochAtStart = expectedEpoch ?? playbackEpoch;
 
     pollIntervalTimer = setInterval(async () => {
+      if (vidAtStart !== activeVideoId || epochAtStart !== playbackEpoch || activeJobId !== jobId) {
+        clearInterval(pollIntervalTimer);
+        pollIntervalTimer = null;
+        return;
+      }
       try {
         const headers = { 'X-Requested-With': 'CueNativeTranslator' };
         if (token) headers['X-Cue-Token'] = token;
         const resp = await fetch(`${endpoint}/jobs/${jobId}?include_partial=1`, { headers, mode: 'cors' });
         if (!resp.ok) return;
+
+        if (vidAtStart !== activeVideoId || epochAtStart !== playbackEpoch || activeJobId !== jobId) {
+          clearInterval(pollIntervalTimer);
+          pollIntervalTimer = null;
+          return;
+        }
 
         const data = await resp.json();
         currentJobStatus = data.progress;
@@ -1524,12 +1728,12 @@
           pollIntervalTimer = null;
           activeJobId = null;
           currentJobStatus = null;
-          applyTranslatedCues(rawCues, data.translations || []);
+          applyTranslatedCues(rawCues, data.translations || [], vidAtStart);
           statusMessage = `翻译完成！已自动更新当前屏幕字幕（共 ${data.translations?.length || 0} 条）。`;
           refreshUI();
           save();
           update();
-          void fetchEpisodeLibrary(getKey());
+          void fetchEpisodeLibrary(vidAtStart, epochAtStart);
         } else if (data.status === 'cancelled') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
@@ -1546,7 +1750,7 @@
           refreshUI();
         } else {
           if (Array.isArray(data.translations) && data.translations.length > 0) {
-            applyTranslatedCues(rawCues, data.translations);
+            applyTranslatedCues(rawCues, data.translations, vidAtStart);
             update();
           }
           statusMessage = data.progress?.message || '正在后台并发翻译中...';
@@ -1559,22 +1763,26 @@
   }
 
   function cancelAiJob() {
-    if (!activeJobId) return;
-    try {
-      const endpoint = getApiEndpoint();
-      const token = getApiToken();
-      const headers = { 'X-Requested-With': 'CueNativeTranslator' };
-      if (token) headers['X-Cue-Token'] = token;
-      fetch(`${endpoint}/jobs/${activeJobId}/cancel`, { method: 'POST', headers, mode: 'cors' });
-      if (pollIntervalTimer) clearInterval(pollIntervalTimer);
+    const jobToCancel = activeJobId;
+    if (pollIntervalTimer) {
+      clearInterval(pollIntervalTimer);
       pollIntervalTimer = null;
-      activeJobId = null;
-      currentJobStatus = null;
-      statusMessage = '已取消翻译任务。';
-      refreshUI();
-    } catch (e) {
-      console.warn('[Cue] Cancel error:', e);
     }
+    activeJobId = null;
+    currentJobStatus = null;
+    if (jobToCancel) {
+      try {
+        const endpoint = getApiEndpoint();
+        const token = getApiToken();
+        const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+        if (token) headers['X-Cue-Token'] = token;
+        fetch(`${endpoint}/jobs/${jobToCancel}/cancel`, { method: 'POST', headers, mode: 'cors' }).catch(() => {});
+      } catch (e) {
+        console.warn('[Cue] Cancel error:', e);
+      }
+    }
+    statusMessage = '已取消翻译任务。';
+    refreshUI();
   }
 
   function formatTimeVtt(sec) {
@@ -2159,6 +2367,23 @@
 
       <!-- MODE 1: AI SUBTITLES -->
       <div id="section-ai-mode">
+        <!-- Episode Info Banner -->
+        <div id="ai-episode-banner" style="margin-bottom:10px;padding:8px 9px;background:#151619;border:1px solid var(--cue-border);border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div style="min-width:0;flex:1;">
+              <div id="ai-ep-title" style="font-size:11.5px;font-weight:650;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                检测中...
+              </div>
+              <div id="ai-ep-sub" style="font-size:10px;color:var(--cue-muted);margin-top:2px;">
+                视频 ID: --
+              </div>
+            </div>
+            <button id="btn-recheck-ep" class="step-button" style="min-height:22px;padding:1px 8px;font-size:10.5px;font-weight:600;white-space:nowrap;margin-left:8px;" title="重新检测正在播放的剧集并刷新轨道">
+              重新识别
+            </button>
+          </div>
+        </div>
+
         <!-- 0. Episode Version Library Card -->
         <div id="ai-library-box" hidden style="margin-bottom:10px;padding:8px 9px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.32);border-radius:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
@@ -2522,24 +2747,53 @@
       }
     }
 
-    // Dynamic #btn-start-ai Text
+    // Episode Info Banner
+    const epTitleEl = $('ai-ep-title');
+    const epSubEl = $('ai-ep-sub');
+    if (epTitleEl && epSubEl) {
+      if (!activeVideoId) {
+        epTitleEl.textContent = '未识别到当前播放剧集';
+        epTitleEl.style.color = 'var(--cue-muted)';
+        epSubEl.textContent = '请在 Netflix 播放页使用或点击右侧「重新识别」';
+      } else {
+        const meta = currentEpisodeMeta || extractEpisodeMeta();
+        epTitleEl.textContent = meta.displayTitle || `视频 ID: ${activeVideoId}`;
+        epTitleEl.style.color = '#fff';
+        epSubEl.textContent = meta.epTitle ? `${meta.epTitle} · ID: ${activeVideoId}` : `视频 ID: ${activeVideoId}`;
+      }
+    }
+
+    // Dynamic #btn-start-ai Text and Disabled State
     const btnStartAi = $('btn-start-ai');
     if (btnStartAi) {
-      const curProvider = getSelectedProvider();
-      const curModel = getSelectedModel();
-      const curEffort = getSelectedEffort();
-      const curTargetLang = getTargetLanguage();
-      const matching = findMatchingVersion(curProvider, curModel, curEffort, curTargetLang);
       const span = btnStartAi.querySelector('span');
-      if (matching) {
-        if (span) span.textContent = '🔄 同模型重新翻译 (覆盖旧版)';
-        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>🔄 同模型重新翻译 (覆盖旧版)</span>`;
-      } else if (episodeVersions && episodeVersions.length >= 3) {
-        if (span) span.textContent = '开始 AI 翻译 (满3版将覆盖最早版本)';
-        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>开始 AI 翻译 (满3版将覆盖最早版本)</span>`;
+      if (!activeVideoId) {
+        btnStartAi.disabled = true;
+        btnStartAi.style.opacity = '0.5';
+        btnStartAi.style.cursor = 'not-allowed';
+        btnStartAi.title = '未识别到当前播放剧集，请在播放时点击「重新识别」';
+        if (span) span.textContent = '等待识别播放剧集...';
+        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>等待识别播放剧集...</span>`;
       } else {
-        if (span) span.textContent = '一键开始全片 AI 翻译';
-        else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>一键开始全片 AI 翻译</span>`;
+        btnStartAi.disabled = false;
+        btnStartAi.style.opacity = '';
+        btnStartAi.style.cursor = '';
+        btnStartAi.title = '';
+        const curProvider = getSelectedProvider();
+        const curModel = getSelectedModel();
+        const curEffort = getSelectedEffort();
+        const curTargetLang = getTargetLanguage();
+        const matching = findMatchingVersion(curProvider, curModel, curEffort, curTargetLang);
+        if (matching) {
+          if (span) span.textContent = '🔄 同模型重新翻译 (覆盖旧版)';
+          else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>🔄 同模型重新翻译 (覆盖旧版)</span>`;
+        } else if (episodeVersions && episodeVersions.length >= 3) {
+          if (span) span.textContent = '开始 AI 翻译 (满3版将覆盖最早版本)';
+          else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>开始 AI 翻译 (满3版将覆盖最早版本)</span>`;
+        } else {
+          if (span) span.textContent = '一键开始全片 AI 翻译';
+          else btnStartAi.innerHTML = `${icon('sparkles', 14)} <span>一键开始全片 AI 翻译</span>`;
+        }
       }
     }
 
@@ -2562,15 +2816,16 @@
     // AI Entry Select dropdown
     const entrySel = $('ai-entry-select');
     if (entrySel) {
-      if (capturedEntries.length) {
-        if (!selectedEntryId || !capturedEntries.some((e) => e.id === selectedEntryId)) {
-          selectedEntryId = capturedEntries[capturedEntries.length - 1].id;
+      const activeEntries = capturedEntries.filter((e) => e.videoId === activeVideoId && e.epoch === playbackEpoch);
+      if (activeEntries.length) {
+        if (!selectedEntryId || !activeEntries.some((e) => e.id === selectedEntryId)) {
+          selectedEntryId = activeEntries[activeEntries.length - 1].id;
         }
-        entrySel.innerHTML = capturedEntries.map((e, idx) =>
+        entrySel.innerHTML = activeEntries.map((e, idx) =>
           `<option value="${h(e.id)}" ${e.id === selectedEntryId ? 'selected' : ''}>#${idx + 1} · ${h(e.source || 'fetch')} · ${e.count || 0} 条 · ${h(e.type || 'TTML')}</option>`
         ).join('');
       } else {
-        entrySel.innerHTML = '<option value="">尚未捕获字幕 (请播放或点击上方「抓取」)</option>';
+        entrySel.innerHTML = '<option value="">尚未捕获当前集字幕 (请播放或点击上方「抓取」)</option>';
       }
     }
 
@@ -2585,13 +2840,14 @@
       $('localFileName').textContent = filename || '支持本地拖拽或导入 .srt / .vtt';
       $('localFileName').title = filename || '';
     } else {
-      const curEntry = capturedEntries.find((e) => e.id === selectedEntryId);
+      const activeEntries = capturedEntries.filter((e) => e.videoId === activeVideoId && e.epoch === playbackEpoch);
+      const curEntry = activeEntries.find((e) => e.id === selectedEntryId);
       if (filename) {
         $('aiFileName').textContent = filename;
       } else if (curEntry) {
-        $('aiFileName').textContent = `已选源: #${capturedEntries.indexOf(curEntry) + 1} (${curEntry.source || 'fetch'}, ${curEntry.count} 条)`;
+        $('aiFileName').textContent = `已选源: #${activeEntries.indexOf(curEntry) + 1} (${curEntry.source || 'fetch'}, ${curEntry.count} 条)`;
       } else {
-        $('aiFileName').textContent = '播放影片或抓取轨道以捕获原生字幕';
+        $('aiFileName').textContent = activeVideoId ? '播放影片或抓取轨道以捕获原生字幕' : '未在播放，请打开 Netflix 播放页';
       }
       $('aiFileName').title = $('aiFileName').textContent;
     }
@@ -2867,9 +3123,22 @@
     };
   }
 
+  // Re-check Episode Button
+  if ($('btn-recheck-ep')) {
+    $('btn-recheck-ep').onclick = () => {
+      recordActivity();
+      syncPlaybackContext(true);
+    };
+  }
+
   // AI Mode Start Button
   $('btn-start-ai').onclick = () => {
     recordActivity();
+    if (!activeVideoId || !/^\d+$/.test(String(activeVideoId))) {
+      statusMessage = '未识别到当前播放剧集，请在 Netflix 播放页使用。';
+      refreshUI();
+      return;
+    }
     void startAiTranslation();
   };
 

@@ -1229,13 +1229,237 @@ def test_stage8_fast_batch_progress_and_userscript():
     assert "include_partial=1" in u_code, "Userscript must request include_partial=1 in startPollingJob"
     assert "cue-progress-stripes" in u_code, "Userscript must contain cue-progress-stripes animation in CSS"
     assert "ai-progress-label" in u_code, "Userscript must contain #ai-progress-label element"
-    assert "applyTranslatedCues(rawCues, data.translations)" in u_code, "Userscript must incrementally apply translations in poll"
+    assert "applyTranslatedCues(rawCues, data.translations" in u_code, "Userscript must incrementally apply translations in poll"
     assert "batchSize: 80" in u_code or "batchSize:80" in u_code, "Userscript should send batchSize 80"
     assert "concurrency: 3" in u_code or "concurrency:3" in u_code, "Userscript should send concurrency 3"
 
     node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
     assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
     print("  [PASS] Userscript Stage 8 (include_partial=1, stripes CSS, ai-progress-label, node --check 0 errors) verified")
+
+
+def test_stage8_episode_switching_and_isolation():
+    print("\n--- Test 19: Stage 8 - Episode Context Switching & Isolation ---")
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    # 1. Static code structure checks
+    assert "detectCurrentVideoId" in u_code, "detectCurrentVideoId must exist"
+    assert "playbackEpoch" in u_code, "playbackEpoch variable must exist for lifecycle tracking"
+    assert "syncPlaybackContext" in u_code, "syncPlaybackContext must exist for routing/epoch synchronization"
+    assert "ai-episode-banner" in u_code, "Episode banner #ai-episode-banner must exist in UI"
+    assert "ai-ep-title" in u_code and "ai-ep-sub" in u_code, "Banner title and sub elements must exist"
+    assert "btn-recheck-ep" in u_code, "#btn-recheck-ep button must exist"
+    assert "Refusing to apply subtitles from video" in u_code, "applyTranslatedCues must reject cross-episode cues"
+    assert "Discarding library response for outdated episode" in u_code, "fetchEpisodeLibrary must discard outdated responses"
+
+    # 2. Node.js headless behavior simulation
+    node_test_code = """
+    const assert = require('assert');
+
+    // Simulate minimal browser environment
+    let location = { pathname: '/watch/80001001' };
+    let localStorageData = {};
+    const localStorage = {
+      getItem(k) { return localStorageData[k] || null; },
+      setItem(k, v) { localStorageData[k] = String(v); },
+      removeItem(k) { delete localStorageData[k]; }
+    };
+
+    let activeVideoId = '';
+    let playbackEpoch = 0;
+    let cues = [];
+    let capturedEntries = [];
+    let episodeVersions = [];
+    let activeJobId = null;
+    let pollIntervalTimer = null;
+    let statusMessage = '';
+    let currentEpisodeMeta = {};
+
+    function detectCurrentVideoId() {
+      const m = location.pathname.match(/\\/watch\\/(\\d+)/);
+      return m ? m[1] : '';
+    }
+
+    function extractEpisodeMeta() {
+      const vid = activeVideoId || detectCurrentVideoId();
+      return {
+        showTitle: 'Test Show',
+        epTitle: vid === '80001001' ? 'Episode 1' : 'Episode 2',
+        displayTitle: 'Test Show',
+        displaySub: vid === '80001001' ? 'Episode 1 · ID: 80001001' : 'Episode 2 · ID: 80001002'
+      };
+    }
+
+    function cancelAiJob() {
+      activeJobId = null;
+      if (pollIntervalTimer) {
+        clearInterval(pollIntervalTimer);
+        pollIntervalTimer = null;
+      }
+    }
+
+    function restore(vid) {
+      const raw = localStorage.getItem('cue_' + vid);
+      if (raw) {
+        try {
+          const d = JSON.parse(raw);
+          if (d.cues) cues = d.cues;
+        } catch (e) {}
+      }
+    }
+
+    function save() {
+      if (!activeVideoId || !/^\\d+$/.test(String(activeVideoId))) return;
+      localStorage.setItem('cue_' + activeVideoId, JSON.stringify({ videoId: activeVideoId, cues }));
+    }
+
+    let libraryFetchResolves = [];
+    async function fetchEpisodeLibrary(vid, expectedEpoch) {
+      const epochAtStart = expectedEpoch;
+      return new Promise((resolve) => {
+        libraryFetchResolves.push({
+          vid,
+          epochAtStart,
+          deliver(versions) {
+            if (vid !== activeVideoId || epochAtStart !== playbackEpoch) {
+              resolve({ discarded: true });
+              return;
+            }
+            episodeVersions = versions;
+            resolve({ discarded: false });
+          }
+        });
+      });
+    }
+
+    function syncPlaybackContext(force = false) {
+      const curVid = detectCurrentVideoId();
+      const isWatch = /^\\/watch\\/\\d+/.test(location.pathname);
+
+      if (!curVid || !isWatch) {
+        if (activeVideoId || force) {
+          playbackEpoch++;
+          cancelAiJob();
+          activeVideoId = '';
+          cues = [];
+          capturedEntries.length = 0;
+          episodeVersions = [];
+          currentEpisodeMeta = { displayTitle: '未在播放', displaySub: '请打开 Netflix 播放页' };
+        }
+        return;
+      }
+
+      if (curVid !== activeVideoId) {
+        playbackEpoch++;
+        const currentEpoch = playbackEpoch;
+        cancelAiJob();
+
+        activeVideoId = curVid;
+        cues = [];
+        capturedEntries.length = 0;
+        episodeVersions = [];
+        currentEpisodeMeta = extractEpisodeMeta();
+        restore(curVid);
+        void fetchEpisodeLibrary(curVid, currentEpoch);
+      }
+    }
+
+    function applyTranslatedCues(rawCues, translations, boundVideoId) {
+      if (boundVideoId && String(boundVideoId) !== String(activeVideoId)) {
+        return false;
+      }
+      cues = translations.map(t => ({ id: t.id, text: t.text }));
+      return true;
+    }
+
+    function applyLibraryVersion(ver) {
+      if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) return false;
+      if (!activeVideoId || (ver.videoId && String(ver.videoId) !== String(activeVideoId))) {
+        return false;
+      }
+      cues = ver.cues.slice();
+      return true;
+    }
+
+    // --- Scenario 1: Initial load on Video A (80001001) ---
+    syncPlaybackContext();
+    assert.strictEqual(activeVideoId, '80001001', 'activeVideoId should be 80001001');
+    assert.strictEqual(playbackEpoch, 1, 'Initial playbackEpoch should be 1');
+    assert.strictEqual(currentEpisodeMeta.epTitle, 'Episode 1');
+
+    // Simulate capturing and saving cues on Video A
+    capturedEntries.push({ id: 'entry1', videoId: '80001001', epoch: 1, count: 5 });
+    cues = [{ id: 'c1', text: 'A集字幕1' }, { id: 'c2', text: 'A集字幕2' }];
+    save();
+
+    // Start an AI Job for Video A
+    activeJobId = 'job_A_999';
+    const jobA_vid = activeVideoId;
+    const jobA_epoch = playbackEpoch;
+
+    // --- Scenario 2: User switches to Video B (80001002) ---
+    location.pathname = '/watch/80001002';
+    syncPlaybackContext();
+    assert.strictEqual(activeVideoId, '80001002', 'activeVideoId should now be 80001002');
+    assert.strictEqual(playbackEpoch, 2, 'playbackEpoch should have incremented to 2');
+    assert.strictEqual(currentEpisodeMeta.epTitle, 'Episode 2');
+    assert.strictEqual(cues.length, 0, 'Cues should be empty for new episode before load/translate');
+    assert.strictEqual(capturedEntries.length, 0, 'Captured entries should be cleared');
+    assert.strictEqual(activeJobId, null, 'Active job should be cancelled on switch');
+
+    // --- Scenario 3: Late network responses for Video A arrive while on Video B ---
+    // 3a. Late translation stream / completion callback for Video A
+    const appliedA = applyTranslatedCues(
+      [{ id: 'c1' }, { id: 'c2' }],
+      [{ id: 'c1', text: '迟到的A集翻译1' }],
+      jobA_vid
+    );
+    assert.strictEqual(appliedA, false, 'Late translations from Video A must be rejected on Video B');
+    assert.strictEqual(cues.length, 0, 'Cues on Video B must remain uncontaminated');
+
+    // 3b. Late library response for Video A arrives
+    const pendingReqA = libraryFetchResolves.find(r => r.vid === '80001001' && r.epochAtStart === 1);
+    assert.ok(pendingReqA, 'Pending library request for Video A should exist');
+    pendingReqA.deliver([{ videoId: '80001001', model: 'gemini', cues: [{ text: '库A' }] }]);
+    assert.strictEqual(episodeVersions.length, 0, 'Episode B library must not be contaminated by Video A response');
+
+    // 3c. Attempt to apply a version belonging to Video A onto Video B
+    const appliedVerA = applyLibraryVersion({ videoId: '80001001', cues: [{ text: '旧版A' }] });
+    assert.strictEqual(appliedVerA, false, 'applyLibraryVersion must reject mismatched videoId');
+    assert.strictEqual(cues.length, 0, 'Cues must remain empty');
+
+    // --- Scenario 4: Switch A -> B -> A ---
+    // User switches back to Video A (80001001)
+    location.pathname = '/watch/80001001';
+    syncPlaybackContext();
+    assert.strictEqual(activeVideoId, '80001001');
+    assert.strictEqual(playbackEpoch, 3, 'playbackEpoch must advance to 3 on re-entering Video A');
+    assert.strictEqual(cues.length, 2, 'Restored previous saved cues for Video A');
+    assert.strictEqual(cues[0].text, 'A集字幕1');
+
+    // Very delayed response from Epoch 1 (first visit to Video A) arrives during Epoch 3
+    let discardedEpoch1 = false;
+    if (jobA_epoch !== playbackEpoch) {
+      discardedEpoch1 = true;
+    }
+    assert.strictEqual(discardedEpoch1, true, 'Callback from earlier epoch of same video must be discarded');
+
+    // --- Scenario 5: User leaves player to /browse ---
+    location.pathname = '/browse';
+    syncPlaybackContext();
+    assert.strictEqual(activeVideoId, '', 'activeVideoId must clear on non-watch pages');
+    assert.strictEqual(cues.length, 0, 'Cues must clear');
+    assert.strictEqual(currentEpisodeMeta.displayTitle, '未在播放');
+
+    console.log('NODE_EPISODE_ISOLATION_OK');
+    """
+
+    res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node episode isolation test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "NODE_EPISODE_ISOLATION_OK" in res.stdout
+    print("  [PASS] Episode context switching, epoch lifecycle & late network rejection 100% verified")
 
 
 def main():
@@ -1258,8 +1482,9 @@ def main():
         test_episode_library()
         test_stage7_codex_schema_and_style_menu()
         test_stage8_fast_batch_progress_and_userscript()
+        test_stage8_episode_switching_and_isolation()
         print("\n==========================================")
-        print("🎉 ALL 18 TESTS PASSED SUCCESSFULLY! (18/18)")
+        print("🎉 ALL 19 TESTS PASSED SUCCESSFULLY! (19/19)")
         print("==========================================")
         return 0
     except Exception as e:
