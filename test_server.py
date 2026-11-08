@@ -492,7 +492,17 @@ def test_userscript_v02_alignment_and_node_check():
     assert "ai-api-endpoint" in code, "Missing ai-api-endpoint input"
     assert "ai-api-token" in code, "Missing ai-api-token input"
     assert "btn-cancel-ai" in code, "Missing btn-cancel-ai button"
-    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button)")
+    assert "ai-entry-select" in code, "Missing ai-entry-select dropdown"
+    assert 'id="tracks"' in code, "Missing tracks dropdown"
+    assert "function getPlayer" in code, "Missing getPlayer function"
+    assert "function getTracks" in code, "Missing getTracks function"
+    assert "function findResolvedSubtitleUrl" in code, "Missing findResolvedSubtitleUrl function"
+    assert "captureSelected" in code, "Missing captureSelected function"
+    assert "downloadSourceFile" in code, "Missing downloadSourceFile function"
+    assert "btn-refresh-tracks" in code, "Missing btn-refresh-tracks button"
+    assert "btn-capture-track" in code, "Missing btn-capture-track button"
+    assert "btn-dl-source" in code, "Missing btn-dl-source button"
+    print("  [PASS] Userscript architecture verified (Shadow DOM #caption, auto-hide, timing offset, font family/weight controls, purge legacy tracks, mutually exclusive modes, draggable panel, old overlay removed, SDH filter, ruby exclusion & max font size, minus/plus icons, API/Token config & cancel button, native tracks capture & ai-entry-select)")
 
 
 def test_sdh_filtering():

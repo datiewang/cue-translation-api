@@ -887,6 +887,123 @@
     return Reflect.apply(xhrSend, this, args);
   };
 
+  // ---------------- Player Native Subtitle Tracks & Manual Capture ----------------
+  function getPlayer() {
+    try {
+      const api = window.netflix?.appContext?.state?.playerApp?.getAPI?.()?.videoPlayer;
+      const ids = api?.getAllPlayerSessionIds?.() || [];
+      const preferred = ids.filter((id) => String(id).includes('watch'));
+      const id = preferred.at(-1) || ids.at(-1);
+      return id ? api.getVideoPlayerBySessionId(id) : null;
+    } catch { return null; }
+  }
+
+  function getTracks() {
+    const player = getPlayer();
+    if (!player) return [];
+    try {
+      return (player.getTimedTextTrackList?.() || [])
+        .filter((t) => t && !t.isNoneTrack && (t.trackId || t.new_track_id))
+        .map((raw) => ({
+          raw,
+          id: String(raw.trackId || raw.new_track_id),
+          lang: String(raw.bcp47 || raw.language || 'unknown'),
+          label: String(raw.displayName || raw.bcp47 || raw.language || 'unknown')
+        }));
+    } catch { return []; }
+  }
+
+  function findResolvedSubtitleUrl(trackId) {
+    const root = window.netflix?.player?.MediaSession;
+    if (!root || !trackId) return null;
+    const seen = new WeakSet();
+    const stack = [{ node: root, depth: 0 }];
+    let scanned = 0;
+    while (stack.length && ++scanned <= 30000) {
+      const { node, depth } = stack.pop();
+      if (!node || typeof node !== 'object' || seen.has(node) || depth > 12) continue;
+      seen.add(node);
+      if (Array.isArray(node)) {
+        for (const t of node) {
+          try {
+            if (t?.trackId === trackId && Array.isArray(t?.urls)) {
+              for (const v of t.urls) {
+                const raw = typeof v === 'string' ? v : v?.url;
+                if (raw && isNetflixResource(raw) && /^https:\/\//.test(raw)) return raw;
+              }
+            }
+          } catch {}
+        }
+      }
+      let keys;
+      try { keys = Object.getOwnPropertyNames(node); } catch { continue; }
+      for (const key of keys) {
+        if (key === '__proto__') continue;
+        let descriptor;
+        try { descriptor = Object.getOwnPropertyDescriptor(node, key); } catch { continue; }
+        if (descriptor && 'value' in descriptor && descriptor.value && typeof descriptor.value === 'object') {
+          stack.push({ node: descriptor.value, depth: depth + 1 });
+        }
+      }
+    }
+    return null;
+  }
+
+  async function captureSelected() {
+    const tracks = getTracks();
+    const track = tracks.find((t) => t.id === activeTrackId) || tracks[0];
+    if (!track) {
+      statusMessage = '播放器尚未提供字幕轨道，请开始播放后重试。';
+      refreshUI();
+      return;
+    }
+    activeTrackId = track.id;
+    statusMessage = `正在查找 ${track.label} 字幕地址…`;
+    refreshUI();
+    const url = findResolvedSubtitleUrl(track.id);
+    if (!url) {
+      statusMessage = `未找到 ${track.label} 字幕网络地址。请在播放器原生菜单中短暂切换至该字幕以激活加载。`;
+      refreshUI();
+      return;
+    }
+    try {
+      const fetchFn = typeof originalFetch === 'function' ? originalFetch : fetch;
+      const resp = await fetchFn.call(window, url, { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bytes = await readLimitedResponse(resp);
+      if (!bytes) throw new Error('字幕流读取失败');
+      const item = storeCapturedEntry(url, bytes, `播放器轨道 ${track.lang}`);
+      if (!item) {
+        statusMessage = '地址已找到，但返回内容不是可识别的字幕。';
+      } else {
+        selectedEntryId = item.id;
+        statusMessage = `成功获取 ${track.label} (${item.type}，共 ${item.count} 条字幕)！`;
+      }
+    } catch (e) {
+      statusMessage = `字幕获取失败：${e?.message || String(e)}`;
+      captureErrors++;
+    }
+    refreshUI();
+  }
+
+  function downloadSourceFile() {
+    const entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+    if (!entry || !entry.text) {
+      statusMessage = '当前无选中的原生源字幕可下载。';
+      refreshUI();
+      return;
+    }
+    const blob = new Blob([entry.text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `source-${getKey()}-${entry.id}.${entry.ext || 'xml'}`;
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
   function parseCuesFromRawEntry(entry) {
     if (!entry || !entry.text) return [];
     const text = entry.text;
@@ -953,9 +1070,18 @@
     activeMode = 'ai';
     source = ''; // Clear local file source
 
-    const entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+    let entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
     if (!entry) {
-      statusMessage = '请先开启 Netflix 原生字幕播放数秒以捕获字幕源。';
+      if (activeTrackId || getTracks().length > 0) {
+        statusMessage = '正在自动抓取所选原生字幕轨道…';
+        refreshUI();
+        await captureSelected();
+        entry = capturedEntries.find((e) => e.id === selectedEntryId) || capturedEntries[capturedEntries.length - 1];
+      }
+    }
+
+    if (!entry) {
+      statusMessage = '请先开启 Netflix 原生字幕播放数秒，或选择轨道点击「抓取所选轨道」。';
       refreshUI();
       return;
     }
@@ -973,7 +1099,16 @@
     const targetLang = getTargetLanguage();
     const fingerprint = await sha256Text(entry.text);
 
-    filename = `AI · ${targetLang} · ${model}`;
+    let srcLang = 'ja';
+    const langMatch = String(entry.source || '').match(/\b([a-z]{2}(?:-[A-Za-z]+)?)\b/i);
+    if (langMatch) {
+      srcLang = langMatch[1].toLowerCase();
+    } else {
+      const trk = getTracks().find((t) => t.id === activeTrackId);
+      if (trk?.lang) srcLang = trk.lang.toLowerCase();
+    }
+
+    filename = `AI · ${srcLang} -> ${targetLang} · ${model}`;
     statusMessage = `正在提交整集翻译（共 ${rawCues.length} 条）...`;
     refreshUI();
 
@@ -981,7 +1116,7 @@
       schema: 'cue-job-request-v1',
       videoId: getKey() || 'unknown',
       sourceFingerprint: fingerprint,
-      sourceLanguage: 'ja',
+      sourceLanguage: srcLang,
       targetLanguage: targetLang,
       model,
       batchSize: 180,
@@ -1595,6 +1730,27 @@
 
       <!-- MODE 1: AI SUBTITLES -->
       <div id="section-ai-mode">
+        <!-- 1. Player Native Subtitle Tracks & Manual Capture -->
+        <div style="margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+            <label style="font-size:10.5px;color:var(--cue-muted);">播放器原生字幕轨道</label>
+            <button id="btn-refresh-tracks" class="step-button" style="min-height:18px;padding:1px 6px;font-size:10px;" title="重新扫描播放器当前提供的字幕轨道">刷新轨道</button>
+          </div>
+          <div style="display:flex;gap:5px;">
+            <select id="tracks" style="flex:1;"></select>
+            <button id="btn-capture-track" class="step-button" style="min-height:28px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap;" title="主动拉取所选原生语言轨道字幕">抓取所选轨道</button>
+          </div>
+        </div>
+
+        <!-- 2. Source Subtitles Dropdown (Captured entries) -->
+        <div style="margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+            <label style="font-size:10.5px;color:var(--cue-muted);">要翻译的原生字幕 (已捕获源)</label>
+            <button id="btn-dl-source" class="step-button" style="min-height:18px;padding:1px 6px;font-size:10px;" title="下载当前选中的原始字幕文件">下载原文件</button>
+          </div>
+          <select id="ai-entry-select"></select>
+        </div>
+
         <details id="ai-config-details" style="margin-bottom:8px;background:#151619;border:1px solid var(--cue-border);border-radius:7px;padding:6px 8px;font-size:11px;">
           <summary style="cursor:pointer;color:var(--cue-muted);user-select:none;outline:none;font-size:11px;font-weight:550;">
             ⚙️ 服务连接配置 (API & Token)
@@ -1800,6 +1956,37 @@
     $('section-ai-mode').hidden = activeMode !== 'ai';
     $('section-local-mode').hidden = activeMode !== 'local';
 
+    // Tracks dropdown
+    const tracksSel = $('tracks');
+    if (tracksSel) {
+      const playerTracks = getTracks();
+      if (playerTracks.length) {
+        if (!activeTrackId || !playerTracks.some((t) => t.id === activeTrackId)) {
+          activeTrackId = playerTracks[0].id;
+        }
+        tracksSel.innerHTML = playerTracks.map((t) =>
+          `<option value="${h(t.id)}" ${t.id === activeTrackId ? 'selected' : ''}>${h(t.label)} (${h(t.lang)})</option>`
+        ).join('');
+      } else {
+        tracksSel.innerHTML = '<option value="">未检测到原生字幕轨道 (播放中刷新)</option>';
+      }
+    }
+
+    // AI Entry Select dropdown
+    const entrySel = $('ai-entry-select');
+    if (entrySel) {
+      if (capturedEntries.length) {
+        if (!selectedEntryId || !capturedEntries.some((e) => e.id === selectedEntryId)) {
+          selectedEntryId = capturedEntries[capturedEntries.length - 1].id;
+        }
+        entrySel.innerHTML = capturedEntries.map((e, idx) =>
+          `<option value="${h(e.id)}" ${e.id === selectedEntryId ? 'selected' : ''}>#${idx + 1} · ${h(e.source || 'fetch')} · ${e.count || 0} 条 · ${h(e.type || 'TTML')}</option>`
+        ).join('');
+      } else {
+        entrySel.innerHTML = '<option value="">尚未捕获字幕 (请播放或点击上方「抓取」)</option>';
+      }
+    }
+
     if ($('ai-api-endpoint') && shadow.activeElement !== $('ai-api-endpoint')) {
       $('ai-api-endpoint').value = getApiEndpoint();
     }
@@ -1811,8 +1998,15 @@
       $('localFileName').textContent = filename || '支持本地拖拽或导入 .srt / .vtt';
       $('localFileName').title = filename || '';
     } else {
-      $('aiFileName').textContent = filename || (capturedEntries.length ? `已准备源字幕 (${capturedEntries.length} 个响应)` : '播放影片以捕获原生字幕');
-      $('aiFileName').title = filename || '';
+      const curEntry = capturedEntries.find((e) => e.id === selectedEntryId);
+      if (filename) {
+        $('aiFileName').textContent = filename;
+      } else if (curEntry) {
+        $('aiFileName').textContent = `已选源: #${capturedEntries.indexOf(curEntry) + 1} (${curEntry.source || 'fetch'}, ${curEntry.count} 条)`;
+      } else {
+        $('aiFileName').textContent = '播放影片或抓取轨道以捕获原生字幕';
+      }
+      $('aiFileName').title = $('aiFileName').textContent;
     }
 
     // Progress box
@@ -1977,6 +2171,39 @@
       event.target.value = '';
     }
   });
+
+  // Tracks & Captured Entries Controls
+  if ($('tracks')) {
+    $('tracks').onchange = (e) => {
+      activeTrackId = e.target.value;
+      recordActivity();
+    };
+  }
+  if ($('btn-refresh-tracks')) {
+    $('btn-refresh-tracks').onclick = () => {
+      refreshUI();
+      recordActivity();
+    };
+  }
+  if ($('btn-capture-track')) {
+    $('btn-capture-track').onclick = async () => {
+      recordActivity();
+      await captureSelected();
+    };
+  }
+  if ($('ai-entry-select')) {
+    $('ai-entry-select').onchange = (e) => {
+      selectedEntryId = e.target.value;
+      refreshUI();
+      recordActivity();
+    };
+  }
+  if ($('btn-dl-source')) {
+    $('btn-dl-source').onclick = () => {
+      downloadSourceFile();
+      recordActivity();
+    };
+  }
 
   // AI Mode Start Button
   $('btn-start-ai').onclick = () => {
