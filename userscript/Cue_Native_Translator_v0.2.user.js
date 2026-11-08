@@ -3,6 +3,7 @@
 // @namespace    https://www.netflix.com/
 // @version      0.3.8
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
+// @author       datiewang
 // @match        https://www.netflix.com/*
 // @run-at       document-start
 // @inject-into  page
