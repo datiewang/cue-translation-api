@@ -1611,8 +1611,8 @@ def test_stage11_auto_translation_and_style_migration():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert "@version      0.3.6" in u_code or "@version      0.3.5" in u_code, "Userscript @version must be 0.3.6 or 0.3.5"
-    assert "VERSION = '0.3.6'" in u_code or "VERSION = '0.3.5'" in u_code, "Userscript VERSION constant must be 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.7, 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"

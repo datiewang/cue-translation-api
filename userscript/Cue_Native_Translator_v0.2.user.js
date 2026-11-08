@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.6
+// @version      0.3.7
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @match        https://www.netflix.com/*
 // @run-at       document-start
@@ -16,7 +16,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.6';
+  const VERSION = '0.3.7';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -2635,13 +2635,17 @@
   shadow.innerHTML = `
     <style>
       :host {
-        --cue-bg: #1b1c20;
-        --cue-elevated: #292a30;
-        --cue-hover: #383940;
-        --cue-border: #3c3d44;
-        --cue-text: #f5f5f6;
-        --cue-muted: #96979f;
+        --cue-bg: #141518;
+        --cue-elevated: #1e2025;
+        --cue-card: #252830;
+        --cue-hover: #2e323b;
+        --cue-border: rgba(255, 255, 255, 0.08);
+        --cue-border-hover: rgba(255, 255, 255, 0.16);
+        --cue-text: #f3f4f6;
+        --cue-muted: #9ca3af;
         --cue-accent: #e50914;
+        --cue-accent-hover: #f40d17;
+        --cue-success: #22c55e;
       }
 
       * { box-sizing: border-box; }
@@ -2653,9 +2657,9 @@
         -webkit-tap-highlight-color: transparent;
       }
 
-      button:focus-visible {
-        outline: 2px solid #fff;
-        outline-offset: 3px;
+      button:focus-visible, select:focus-visible, input:focus-visible {
+        outline: 2px solid rgba(229, 9, 20, 0.85);
+        outline-offset: 2px;
       }
 
       button svg { flex-shrink: 0; }
@@ -2751,45 +2755,59 @@
         justify-content: center;
         gap: 7px;
         min-height: 36px;
-        padding: 8px 13px;
+        padding: 8px 14px;
         border: 1px solid rgba(255,255,255,.18);
         border-radius: 999px;
-        background: rgba(27,28,32,.91);
+        background: rgba(20, 21, 24, 0.92);
         backdrop-filter: blur(16px);
         -webkit-backdrop-filter: blur(16px);
         color: var(--cue-text);
         font-size: 12px;
         font-weight: 650;
         letter-spacing: .15px;
-        box-shadow: 0 4px 18px #0005;
+        box-shadow: 0 4px 18px rgba(0,0,0,0.4);
         pointer-events: auto;
-        transition: background .2s, opacity .22s, visibility .22s, transform .2s;
+        transition: background .18s, opacity .22s, visibility .22s, transform .15s;
       }
 
       #toggle:hover, #toggle.active {
-        background: rgba(56,57,64,.96);
+        background: rgba(46, 50, 59, 0.96);
       }
 
-      /* Control Panel (Draggable) */
+      /* Control Panel (Draggable, Content-first, Notion Clean Aesthetic) */
       #panel {
         position: fixed;
         top: 132px;
         right: 24px;
-        width: 320px;
-        max-width: calc(100vw - 32px);
-        max-height: calc(100vh - 155px);
+        width: 328px;
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 140px);
         overflow-y: auto;
-        padding: 16px;
+        padding: 14px;
         border: 1px solid var(--cue-border);
-        border-radius: 16px;
-        background: rgba(27,28,32,.97);
+        border-radius: 14px;
+        background: rgba(20, 21, 24, 0.96);
         color: var(--cue-text);
-        font: 12.5px -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif;
-        box-shadow: 0 16px 44px #0009;
+        font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", sans-serif;
+        box-shadow: 0 18px 48px rgba(0,0,0,0.65);
         backdrop-filter: blur(20px);
         -webkit-backdrop-filter: blur(20px);
         pointer-events: auto;
         transition: opacity .22s, visibility .22s;
+      }
+
+      #panel::-webkit-scrollbar {
+        width: 4px;
+      }
+      #panel::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      #panel::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.16);
+        border-radius: 4px;
+      }
+      #panel::-webkit-scrollbar-thumb:hover {
+        background: rgba(255, 255, 255, 0.3);
       }
 
       #toggle.cue-hidden, #panel.cue-hidden {
@@ -2802,9 +2820,11 @@
         display: flex;
         justify-content: space-between;
         align-items: center;
-        margin-bottom: 14px;
+        margin-bottom: 12px;
         cursor: grab;
         user-select: none;
+        padding: 2px 2px 6px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
       }
 
       .header:active { cursor: grabbing; }
@@ -2812,39 +2832,51 @@
       .header-left {
         display: flex;
         align-items: center;
-        gap: 9px;
+        gap: 8px;
       }
 
       .header-icon {
-        width: 32px;
-        height: 32px;
+        width: 28px;
+        height: 28px;
         display: flex;
         align-items: center;
         justify-content: center;
         color: #fff;
-        background: #b90912;
-        border-radius: 8px;
+        background: #e50914;
+        border-radius: 7px;
       }
 
       .title {
-        font-size: 14.5px;
-        font-weight: 650;
-        line-height: 1.25;
+        font-size: 13.5px;
+        font-weight: 700;
+        line-height: 1.2;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .version-tag {
+        font-size: 9px;
+        font-weight: 500;
+        color: var(--cue-muted);
+        background: rgba(255, 255, 255, 0.08);
+        padding: 1px 5px;
+        border-radius: 4px;
       }
 
       .subtitle {
-        margin-top: 2px;
-        font-size: 9.5px;
+        margin-top: 1px;
+        font-size: 9px;
         color: var(--cue-muted);
-        letter-spacing: .7px;
+        letter-spacing: .5px;
       }
 
       .icon-button {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 28px;
-        height: 28px;
+        width: 26px;
+        height: 26px;
         border: 0;
         border-radius: 6px;
         color: var(--cue-muted);
@@ -2857,13 +2889,13 @@
         color: white;
       }
 
-      /* Mode Switcher: Mutually Exclusive [ 📁 导入字幕 | 🤖 AI 字幕 ] */
+      /* Mode Switcher: Mutually Exclusive [ 🤖 AI 字幕 | 📁 本地字幕 | 🎨 样式设置 ] */
       .mode-switcher {
         display: flex;
-        gap: 4px;
-        background: #151619;
+        gap: 3px;
+        background: #111215;
         padding: 3px;
-        border-radius: 9px;
+        border-radius: 8px;
         border: 1px solid var(--cue-border);
         margin-bottom: 12px;
       }
@@ -2875,8 +2907,8 @@
         justify-content: center;
         gap: 4px;
         border: 0;
-        border-radius: 7px;
-        padding: 6px 2px;
+        border-radius: 6px;
+        padding: 6px 3px;
         font-size: 11px;
         color: var(--cue-muted);
         background: transparent;
@@ -2890,79 +2922,118 @@
         font-weight: 650;
       }
 
-      .upload-button {
-        width: 100%;
-        min-height: 38px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 8px;
-        border: 1px solid var(--cue-border);
-        border-radius: 9px;
-        background: var(--cue-elevated);
-        color: #fff;
-        font-weight: 600;
-        font-size: 12px;
-        transition: background .15s, border-color .15s;
-      }
-
-      .upload-button:hover {
-        background: var(--cue-hover);
-        border-color: #666872;
-      }
-
+      /* Primary Action Buttons */
       .ai-action-btn {
         width: 100%;
-        min-height: 38px;
+        min-height: 36px;
         display: flex;
         align-items: center;
         justify-content: center;
         gap: 7px;
         border: 1px solid var(--cue-accent);
-        border-radius: 9px;
+        border-radius: 8px;
         background: var(--cue-accent);
         color: #fff;
         font-weight: 650;
         font-size: 12px;
+        transition: background .15s ease, opacity .15s ease;
       }
 
-      .ai-action-btn:hover { background: #b90912; }
+      .ai-action-btn:hover { background: var(--cue-accent-hover); }
+
+      .upload-button {
+        width: 100%;
+        min-height: 34px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        border: 1px solid var(--cue-border);
+        border-radius: 8px;
+        background: var(--cue-elevated);
+        color: #fff;
+        font-weight: 600;
+        font-size: 11.5px;
+        transition: background .15s, border-color .15s;
+      }
+
+      .upload-button:hover {
+        background: var(--cue-hover);
+        border-color: var(--cue-border-hover);
+      }
+
+      /* Drag & Drop Zone */
+      .drop-zone {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 22px 14px;
+        border: 1.5px dashed rgba(255, 255, 255, 0.18);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.02);
+        cursor: pointer;
+        text-align: center;
+        transition: border-color .15s, background .15s;
+      }
+
+      .drop-zone:hover, .drop-zone.dragover {
+        border-color: var(--cue-accent);
+        background: rgba(229, 9, 20, 0.06);
+      }
+
+      .drop-zone-icon {
+        color: var(--cue-muted);
+        margin-bottom: 6px;
+      }
+
+      .drop-zone-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--cue-text);
+      }
+
+      .drop-zone-hint {
+        font-size: 10px;
+        color: var(--cue-muted);
+        margin-top: 3px;
+      }
 
       .file-name {
-        margin-top: 7px;
-        font-size: 11px;
+        margin-top: 6px;
+        font-size: 10.5px;
         color: var(--cue-muted);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        text-align: center;
       }
 
-      .section {
-        margin-top: 14px;
+      /* Cards & Containers */
+      .section-card {
+        background: #17181c;
+        border: 1px solid var(--cue-border);
+        border-radius: 8px;
+        padding: 9px 10px;
+        margin-bottom: 8px;
       }
 
       .section-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        margin-bottom: 8px;
       }
 
-      .section-title {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        color: #d6d6da;
-        font-size: 11.5px;
+      .sub-label {
+        font-size: 10.5px;
+        color: var(--cue-muted);
         font-weight: 500;
       }
-
-      .section-title svg { color: var(--cue-muted); }
 
       .value {
         color: var(--cue-text);
         font-variant-numeric: tabular-nums;
-        font-size: 12.5px;
+        font-size: 12px;
         font-weight: 650;
       }
 
@@ -2973,51 +3044,57 @@
       }
 
       .step-button {
-        min-height: 32px;
-        padding: 6px 2px;
+        min-height: 28px;
+        padding: 4px 2px;
         border: 1px solid transparent;
-        border-radius: 7px;
+        border-radius: 6px;
         background: var(--cue-elevated);
         color: #e4e4e7;
-        font-size: 11.5px;
+        font-size: 11px;
         font-weight: 550;
         font-variant-numeric: tabular-nums;
         transition: background .15s, transform .1s;
       }
 
       .step-button:hover { background: var(--cue-hover); }
-      .step-button:active { transform: scale(.95); }
+      .step-button:active { transform: scale(.96); }
+
+      .step-circle {
+        border-radius: 50%;
+        background: var(--cue-elevated);
+      }
 
       .size-controls {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
       }
 
       .size-value {
-        min-width: 44px;
+        min-width: 40px;
         text-align: center;
       }
 
       select, input[type="text"], input[type="password"] {
-        background: #24252a;
+        background: #202228;
         border: 1px solid var(--cue-border);
-        border-radius: 7px;
-        padding: 6px 8px;
+        border-radius: 6px;
+        padding: 5px 8px;
         width: 100%;
         color: var(--cue-text);
-        font-size: 11.5px;
+        font-size: 11px;
         outline: none;
+        transition: border-color .15s;
       }
 
       select:focus, input:focus { border-color: var(--cue-accent); }
 
       .segmented {
         display: flex;
-        gap: 3px;
-        background: #151619;
-        padding: 3px;
-        border-radius: 7px;
+        gap: 2px;
+        background: #111215;
+        padding: 2px;
+        border-radius: 6px;
         border: 1px solid var(--cue-border);
       }
 
@@ -3025,10 +3102,11 @@
         flex: 1;
         border: 0;
         background: transparent;
-        font-size: 10.5px;
+        font-size: 10px;
         padding: 4px 2px;
-        border-radius: 5px;
+        border-radius: 4px;
         color: var(--cue-muted);
+        transition: all .12s;
       }
 
       .segmented button.active {
@@ -3037,9 +3115,135 @@
         font-weight: 600;
       }
 
+      /* Collapsible Sections (<details>) */
+      .cue-details {
+        margin-bottom: 7px;
+        background: #17181c;
+        border: 1px solid var(--cue-border);
+        border-radius: 8px;
+        overflow: hidden;
+        transition: border-color .15s ease, background .15s ease;
+      }
+
+      .cue-details:hover {
+        border-color: var(--cue-border-hover);
+      }
+
+      .cue-details[open] {
+        background: #191b20;
+        border-color: rgba(255, 255, 255, 0.16);
+      }
+
+      .cue-details-summary {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 9px;
+        cursor: pointer;
+        color: var(--cue-text);
+        user-select: none;
+        outline: none;
+        font-size: 11px;
+        font-weight: 550;
+      }
+
+      .cue-details-summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .cue-details-summary::after {
+        content: '';
+        margin-left: auto;
+        width: 5px;
+        height: 5px;
+        border-right: 1.5px solid var(--cue-muted);
+        border-bottom: 1.5px solid var(--cue-muted);
+        transform: rotate(45deg);
+        transition: transform .18s ease;
+      }
+
+      .cue-details[open] .cue-details-summary::after {
+        transform: rotate(-135deg);
+      }
+
+      .cue-details-body {
+        padding: 4px 9px 9px;
+        border-top: 1px solid rgba(255, 255, 255, 0.05);
+      }
+
+      .cue-pill-badge {
+        font-size: 9.5px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: rgba(255,255,255,0.08);
+        color: var(--cue-muted);
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      .toggle-row-button {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        padding: 6px 8px;
+        border: 1px solid rgba(255, 255, 255, 0.05);
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.02);
+        color: var(--cue-text);
+        text-align: left;
+        transition: background .15s, border-color .15s;
+      }
+
+      .toggle-row-button:hover {
+        background: rgba(255, 255, 255, 0.05);
+        border-color: rgba(255, 255, 255, 0.12);
+      }
+
+      .toggle-row-title {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      .toggle-row-desc {
+        display: block;
+        font-size: 9.5px;
+        color: var(--cue-muted);
+        margin-top: 1px;
+      }
+
+      /* Style Groups */
+      .style-group {
+        margin-bottom: 10px;
+      }
+
+      .style-group-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 5px;
+        padding: 0 1px;
+      }
+
+      .style-group-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10.5px;
+        font-weight: 650;
+        color: #e4e4e7;
+        letter-spacing: .3px;
+      }
+
+      .style-group-tip {
+        font-size: 9.5px;
+        color: var(--cue-muted);
+      }
+
       .divider {
         height: 1px;
-        margin: 14px 0 10px;
+        margin: 10px 0 8px;
         background: var(--cue-border);
       }
 
@@ -3047,21 +3251,21 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        gap: 5px;
       }
 
       .action {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 6px;
-        min-height: 32px;
-        padding: 6px 9px;
+        gap: 5px;
+        min-height: 30px;
+        padding: 5px 8px;
         border: 0;
-        border-radius: 7px;
+        border-radius: 6px;
         background: transparent;
         color: #c7c7cd;
-        font-size: 11px;
+        font-size: 10.5px;
         transition: background .15s, color .15s;
       }
 
@@ -3070,7 +3274,7 @@
       .action.full { width: 100%; justify-content: flex-start; }
 
       .progress-box {
-        background: #232428;
+        background: #1c1d22;
         border-radius: 7px;
         padding: 8px;
         border: 1px solid var(--cue-border);
@@ -3078,8 +3282,8 @@
       }
 
       .progress-track {
-        height: 6px;
-        background: #141518;
+        height: 5px;
+        background: #101114;
         border-radius: 3px;
         overflow: hidden;
         margin: 5px 0 2px;
@@ -3110,13 +3314,13 @@
       }
 
       #status {
-        margin-top: 10px;
-        padding: 8px 9px;
-        border-radius: 7px;
-        background: #232428;
+        margin-top: 8px;
+        padding: 7px 9px;
+        border-radius: 6px;
+        background: #17181c;
         color: var(--cue-muted);
-        font-size: 11px;
-        line-height: 1.45;
+        font-size: 10.5px;
+        line-height: 1.4;
         white-space: pre-line;
         overflow-wrap: anywhere;
       }
@@ -3132,18 +3336,21 @@
     <div id="panel" hidden>
       <div class="header" id="panel-header" title="按住拖拽面板">
         <div class="header-left">
-          <div class="header-icon">${icon('captions', 18)}</div>
+          <div class="header-icon">${icon('captions', 16)}</div>
           <div>
-            <div class="title">Cue</div>
+            <div class="title">
+              <span>Cue</span>
+              <span class="version-tag">v0.3.7</span>
+            </div>
             <div class="subtitle">SUBTITLE OVERLAY</div>
           </div>
         </div>
         <button id="close" class="icon-button" title="关闭面板" aria-label="关闭面板">
-          ${icon('close', 16)}
+          ${icon('close', 15)}
         </button>
       </div>
 
-      <!-- Mode & Tab Switcher: [ 🤖 AI 字幕 | 📁 本地字幕 | 🎨 样式菜单 ] -->
+      <!-- Mode & Tab Switcher: [ 🤖 AI 智能字幕 | 📁 本地导入字幕 | 🎨 样式菜单 ] -->
       <div class="mode-switcher">
         <button id="btn-mode-ai" class="mode-btn active">
           ${icon('sparkles', 13)} <span>AI 智能字幕</span>
@@ -3158,279 +3365,316 @@
 
       <!-- MODE 1: AI SUBTITLES -->
       <div id="section-ai-mode">
-        <!-- Episode Info Banner -->
-        <div id="ai-episode-banner" style="margin-bottom:10px;padding:8px 9px;background:#151619;border:1px solid var(--cue-border);border-radius:8px;">
+        <!-- 1. Episode Info Banner -->
+        <div id="ai-episode-banner">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <div style="min-width:0;flex:1;">
               <div id="ai-ep-title" style="font-size:11.5px;font-weight:650;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 检测中...
               </div>
-              <div id="ai-ep-sub" style="font-size:10px;color:var(--cue-muted);margin-top:2px;">
+              <div id="ai-ep-sub" style="font-size:9.5px;color:var(--cue-muted);margin-top:2px;">
                 视频 ID: --
               </div>
             </div>
-            <button id="btn-recheck-ep" class="step-button" style="min-height:22px;padding:1px 8px;font-size:10.5px;font-weight:600;white-space:nowrap;margin-left:8px;" title="重新检测正在播放的剧集并刷新轨道">
+            <button id="btn-recheck-ep" class="step-button" style="min-height:22px;padding:1px 7px;font-size:10px;font-weight:600;white-space:nowrap;margin-left:8px;" title="重新检测正在播放的剧集并刷新轨道">
               重新识别
             </button>
           </div>
         </div>
 
-        <!-- Auto Translation Switch & Status -->
-        <div id="ai-auto-translate-box" class="section" style="margin-top:0;margin-bottom:10px;padding:8px 9px;background:#151619;border:1px solid var(--cue-border);border-radius:8px;">
+        <!-- 2. Auto Translation Switch & Status Banner -->
+        <div id="ai-auto-translate-box" class="section-card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-size:11px;font-weight:550;color:var(--cue-text);">
               <input type="checkbox" id="chk-auto-translate" style="cursor:pointer;accent-color:#e50914;">
               <span>自动翻译 (无中文字幕时自动执行)</span>
             </label>
-            <span id="auto-translate-badge" style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已关闭</span>
+            <span id="auto-translate-badge" class="cue-pill-badge">已关闭</span>
           </div>
-          <div id="auto-translate-target-label" style="font-size:9.5px;color:var(--cue-muted);margin-top:4px;">
+          <div id="ai-auto-status-desc" style="font-size:10px;color:#a1a1aa;margin-top:5px;line-height:1.35;">
+            就绪 · 换集或播放时自动优先匹配中文缓存
+          </div>
+          <div id="auto-translate-target-label" style="font-size:9.5px;color:var(--cue-muted);margin-top:3px;">
             目标语言：简体中文 (zh-Hans) · 优先级：有效缓存 > 日语 > 英语
           </div>
         </div>
 
-        <!-- 0. Episode Version Library Card -->
-        <div id="ai-library-box" hidden style="margin-bottom:10px;padding:8px 9px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.32);border-radius:8px;">
+        <!-- 3. Episode Version Library Card (Shown when cache hits / versions detected) -->
+        <div id="ai-library-box" hidden class="section-card" style="background:rgba(34,197,94,0.06);border-color:rgba(34,197,94,0.25);">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-            <span id="ai-library-title" style="font-size:11px;font-weight:650;color:#4ade80;">📚 检测到本集已有版本 (1/3)</span>
-            <span style="font-size:9.5px;color:var(--cue-muted);">最多保存3版</span>
+            <span id="ai-library-title" style="font-size:10.5px;font-weight:650;color:#4ade80;">📚 检测到本集已有版本 (1/3)</span>
+            <span style="font-size:9px;color:var(--cue-muted);">最多保存3版</span>
           </div>
           <select id="ai-library-select" style="margin-bottom:6px;"></select>
-          <div style="display:flex;gap:6px;">
-            <button id="btn-dl-library-version" class="step-button" style="flex:1.2;min-height:28px;font-size:11px;font-weight:650;background:#22c55e;color:#052e16;border-color:#22c55e;" title="直接下载所选历史版本的 .vtt 字幕文件并载入">
-              ⬇️ 直接下载所选版本
-            </button>
-            <button id="btn-apply-library-version" class="step-button" style="flex:1;min-height:28px;font-size:11px;" title="将所选历史版本直接载入当前播放器">
+          <div style="display:flex;gap:5px;">
+            <button id="btn-apply-library-version" class="step-button" style="flex:1;min-height:26px;font-size:10.5px;" title="将所选历史版本直接载入当前播放器">
               ▶️ 仅载入字幕
             </button>
+            <button id="btn-dl-library-version" class="step-button" style="flex:1.2;min-height:26px;font-size:10.5px;font-weight:650;background:#166534;color:#dcfce7;border:1px solid #22c55e;" title="直接下载所选历史版本的 .vtt 字幕文件并载入">
+              ⬇️ 下载所选版本
+            </button>
           </div>
         </div>
 
-        <!-- 1. Player Native Subtitle Tracks & Manual Capture -->
-        <div style="margin-bottom:8px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
-            <label style="font-size:10.5px;color:var(--cue-muted);">播放器原生字幕轨道</label>
-            <button id="btn-refresh-tracks" class="step-button" style="min-height:18px;padding:1px 6px;font-size:10px;" title="重新扫描播放器当前提供的字幕轨道">刷新轨道</button>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <select id="tracks" style="flex:1;"></select>
-            <button id="btn-capture-track" class="step-button" style="min-height:28px;padding:2px 8px;font-size:11px;font-weight:600;white-space:nowrap;" title="主动拉取所选原生语言轨道字幕">抓取所选轨道</button>
-          </div>
-        </div>
-
-        <!-- 2. Source Subtitles Dropdown (Captured entries) -->
-        <div style="margin-bottom:8px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
-            <label style="font-size:10.5px;color:var(--cue-muted);">要翻译的原生字幕 (已捕获源)</label>
-            <button id="btn-dl-source" class="step-button" style="min-height:18px;padding:1px 6px;font-size:10px;" title="下载当前选中的原始字幕文件">下载原文件</button>
-          </div>
-          <select id="ai-entry-select"></select>
-        </div>
-
-        <details id="ai-config-details" style="margin-bottom:8px;background:#151619;border:1px solid var(--cue-border);border-radius:7px;padding:6px 8px;font-size:11px;">
-          <summary style="cursor:pointer;color:var(--cue-muted);user-select:none;outline:none;font-size:11px;font-weight:550;">
-            ⚙️ 服务连接配置 (API & Token)
-          </summary>
-          <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
-            <div>
-              <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px;">API 服务地址</label>
-              <input id="ai-api-endpoint" type="text" placeholder="http://127.0.0.1:18092" style="font-size:11px;padding:4px 6px;">
-            </div>
-            <div>
-              <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px;">访问令牌 (Token)</label>
-              <input id="ai-api-token" type="password" placeholder="输入 X-Cue-Token" style="font-size:11px;padding:4px 6px;">
-            </div>
-          </div>
-        </details>
-
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
-          <div>
-            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">服务商</label>
-            <select id="ai-provider"></select>
-          </div>
-          <div>
-            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">模型</label>
-            <select id="ai-model"></select>
-          </div>
-          <div>
-            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">推理强度 (Effort)</label>
-            <select id="ai-effort"></select>
-          </div>
-          <div>
-            <label style="display:block;font-size:10.5px;color:var(--cue-muted);margin-bottom:3px">目标语言</label>
-            <select id="ai-target-lang">
-              <option value="zh-Hans">简体中文 (zh-Hans)</option>
-              <option value="zh-Hant">繁体中文 (zh-Hant)</option>
-              <option value="en">英语 (en)</option>
-              <option value="ja">日语 (ja)</option>
-            </select>
-          </div>
-        </div>
-
+        <!-- 4. Primary AI Translation Action Button -->
         <button id="btn-start-ai" class="ai-action-btn">
           ${icon('sparkles', 14)} <span>一键开始全片 AI 翻译</span>
         </button>
 
+        <!-- 5. In-flight Progress Box -->
         <div id="ai-progress-box" class="progress-box" hidden>
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <small id="ai-progress-label" style="font-size:10.5px"><b>翻译中...</b></small>
+            <small id="ai-progress-label" style="font-size:10px"><b>翻译中...</b></small>
             <div style="display:flex;align-items:center;gap:6px;">
-              <small id="ai-progress-text" style="font-size:10.5px">0%</small>
-              <button id="btn-cancel-ai" class="step-button" style="min-height:20px;padding:1px 6px;font-size:10px;color:#ff626b;" title="中止进行中的任务">取消</button>
+              <small id="ai-progress-text" style="font-size:10px">0%</small>
+              <button id="btn-cancel-ai" class="step-button" style="min-height:18px;padding:1px 5px;font-size:9.5px;color:#ff626b;" title="中止进行中的任务">取消</button>
             </div>
           </div>
           <div class="progress-track"><div id="ai-progress-bar" class="progress-bar"></div></div>
         </div>
 
         <div class="file-name" id="aiFileName">尚未开始翻译</div>
+
+        <!-- 6. Low-Frequency Settings (Collapsible Accordions) -->
+        <div style="margin-top:10px;">
+          <!-- 6a. AI Model & Target Language Details -->
+          <details id="ai-model-details" class="cue-details">
+            <summary class="cue-details-summary">
+              ${icon('sparkles', 13)}
+              <span>AI 模型与语言参数</span>
+              <span id="summary-model-badge" class="cue-pill-badge" style="margin-left:auto;">Gemini 3.8 Flash</span>
+            </summary>
+            <div class="cue-details-body">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px;">
+                <div>
+                  <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px">服务商</label>
+                  <select id="ai-provider"></select>
+                </div>
+                <div>
+                  <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px">模型</label>
+                  <select id="ai-model"></select>
+                </div>
+                <div>
+                  <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px">推理强度 (Effort)</label>
+                  <select id="ai-effort"></select>
+                </div>
+                <div>
+                  <label style="display:block;font-size:10px;color:var(--cue-muted);margin-bottom:2px">目标语言</label>
+                  <select id="ai-target-lang">
+                    <option value="zh-Hans">简体中文 (zh-Hans)</option>
+                    <option value="zh-Hant">繁体中文 (zh-Hant)</option>
+                    <option value="en">英语 (en)</option>
+                    <option value="ja">日语 (ja)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- 6b. Native Track Capture & Source Selection Details -->
+          <details id="ai-source-details" class="cue-details">
+            <summary class="cue-details-summary">
+              ${icon('captions', 13)}
+              <span>原生字幕来源与抓取</span>
+              <span id="summary-source-badge" class="cue-pill-badge" style="margin-left:auto;">播放器轨道</span>
+            </summary>
+            <div class="cue-details-body">
+              <div style="margin-top:4px;margin-bottom:6px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;">
+                  <label style="font-size:10px;color:var(--cue-muted);">播放器原生字幕轨道</label>
+                  <button id="btn-refresh-tracks" class="step-button" style="min-height:18px;padding:1px 5px;font-size:9.5px;" title="重新扫描播放器当前提供的字幕轨道">刷新</button>
+                </div>
+                <div style="display:flex;gap:4px;">
+                  <select id="tracks" style="flex:1;"></select>
+                  <button id="btn-capture-track" class="step-button" style="min-height:26px;padding:2px 7px;font-size:10.5px;font-weight:600;white-space:nowrap;" title="主动拉取所选原生语言轨道字幕">抓取轨道</button>
+                </div>
+              </div>
+
+              <div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;">
+                  <label style="font-size:10px;color:var(--cue-muted);">要翻译的字幕源 (已捕获)</label>
+                  <button id="btn-dl-source" class="step-button" style="min-height:18px;padding:1px 5px;font-size:9.5px;" title="下载当前选中的原始字幕文件">下载原件</button>
+                </div>
+                <select id="ai-entry-select"></select>
+              </div>
+            </div>
+          </details>
+
+          <!-- 6c. API Endpoint & Token Configuration -->
+          <details id="ai-config-details" class="cue-details">
+            <summary class="cue-details-summary">
+              ${icon('font', 13)}
+              <span>服务连接配置 (API & Token)</span>
+            </summary>
+            <div class="cue-details-body">
+              <div style="margin-top:4px;display:flex;flex-direction:column;gap:5px;">
+                <div>
+                  <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">API 服务地址</label>
+                  <input id="ai-api-endpoint" type="text" placeholder="http://127.0.0.1:18092" style="font-size:10.5px;padding:4px 6px;">
+                </div>
+                <div>
+                  <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">访问令牌 (Token)</label>
+                  <input id="ai-api-token" type="password" placeholder="输入 X-Cue-Token" style="font-size:10.5px;padding:4px 6px;">
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
       </div>
 
       <!-- MODE 2: LOCAL SUBTITLE IMPORT -->
       <div id="section-local-mode" hidden>
         <input id="file" type="file" accept=".srt,.vtt" hidden>
-        <button id="open" class="upload-button">
-          ${icon('upload', 14)} <span>导入字幕文件 (.srt / .vtt)</span>
-        </button>
-        <div id="localFileName" class="file-name">支持本地拖拽或导入</div>
+        <div id="drop-zone" class="drop-zone" role="button" tabindex="0">
+          <div class="drop-zone-icon">${icon('upload', 24)}</div>
+          <div class="drop-zone-title">导入本地字幕文件</div>
+          <div class="drop-zone-hint">点击选择文件，或直接拖拽 .srt / .vtt 文件至此处</div>
+          <button id="open" class="upload-button" style="margin-top:12px;width:auto;padding:0 18px;">
+            ${icon('upload', 14)} <span>浏览本地字幕</span>
+          </button>
+        </div>
+        <div id="localFileName" class="file-name">支持本地拖拽或导入 .srt / .vtt</div>
       </div>
 
       <!-- MODE 3: STYLE MENU -->
       <div id="section-style-mode" hidden>
-        <!-- 0. Timing Offset Controls (Moved from Common to Style Tab) -->
-        <div id="section-timing-controls">
-          <div class="section" style="margin-top:0;">
-            <div class="section-head">
-              <div class="section-title">
-                ${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span>
-              </div>
+        <!-- GROUP 1: 时间同步 (Timing Synchronization) -->
+        <div class="style-group" id="section-timing-controls">
+          <div class="style-group-head">
+            <span class="style-group-title">${icon('clock', 13)} <span>时间同步</span></span>
+            <span class="style-group-tip">快捷键 Option + [ / ]</span>
+          </div>
+          <div class="section-card">
+            <div class="section-head" style="margin-bottom:6px;">
+              <span class="sub-label">当前时间偏移</span>
               <div style="display:flex;align-items:center;gap:6px;">
                 <span id="offset" class="value">+0.0s</span>
-                <button id="btn-offset-reset" class="step-button" style="min-height:20px;padding:1px 6px;font-size:10px;" title="重置时间偏移为 0">重置</button>
+                <button id="btn-offset-reset" class="step-button" style="min-height:18px;padding:1px 6px;font-size:9.5px;" title="重置时间偏移为 0">重置</button>
               </div>
             </div>
             <div class="offset-controls">
-              <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5</button>
-              <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1</button>
-              <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1</button>
-              <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5</button>
+              <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5s</button>
+              <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1s</button>
+              <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1s</button>
+              <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5s</button>
             </div>
           </div>
         </div>
 
-        <div class="divider"></div>
-
-        <!-- 1. Bilingual Subtitles Toggle & Sub-style Presets -->
-        <div class="section" style="margin-top:0;">
-          <div class="section-head">
-            <div class="section-title">
-              ${icon('captions', 14)} <span>双语字幕设置</span>
-            </div>
+        <!-- GROUP 2: 字幕显示 (Subtitle Display & Content) -->
+        <div class="style-group">
+          <div class="style-group-head">
+            <span class="style-group-title">${icon('captions', 13)} <span>字幕显示</span></span>
           </div>
-          <button id="btn-toggle-bilingual" class="action full" style="margin-bottom:8px;">
-            ${icon('captions', 14)} <span>双语字幕 (底部显示原文小字)</span>
-            <span id="bilingual-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
-          </button>
+          <div class="section-card" style="display:flex;flex-direction:column;gap:7px;">
+            <!-- Bilingual Toggle -->
+            <button id="btn-toggle-bilingual" class="toggle-row-button">
+              <div class="toggle-row-left">
+                <span class="toggle-row-title">双语字幕</span>
+                <span class="toggle-row-desc">主字幕下方显示原语言小字</span>
+              </div>
+              <span id="bilingual-status-badge" class="cue-pill-badge">已开启</span>
+            </button>
 
-          <div id="wrap-sub-style" style="margin-bottom:6px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-              <label style="font-size:10.5px;color:var(--cue-muted);">副字幕样式预设 (下方原文)</label>
+            <!-- Sub-style Presets -->
+            <div id="wrap-sub-style">
+              <div class="sub-label" style="margin-bottom:3px;">副字幕样式预设</div>
+              <select id="sel-sub-style" style="display:none;">
+                <option value="silver">经典银灰 · 柔和电影感 (默认)</option>
+                <option value="gold">暖金撞色 · 经典黄白双语</option>
+                <option value="pill">磨砂胶囊 · 沉浸学习底衬</option>
+              </select>
+              <div class="segmented" id="sub-style-segmented">
+                <button class="sub-style-btn active" data-sub-style="silver">银灰 (经典)</button>
+                <button class="sub-style-btn" data-sub-style="gold">暖金 (撞色)</button>
+                <button class="sub-style-btn" data-sub-style="pill">胶囊 (底衬)</button>
+              </div>
             </div>
-            <select id="sel-sub-style" style="margin-bottom:6px;">
-              <option value="silver">经典银灰 · 柔和电影感 (默认)</option>
-              <option value="gold">暖金撞色 · 经典黄白双语</option>
-              <option value="pill">磨砂胶囊 · 沉浸学习底衬</option>
-            </select>
-            <div class="segmented" id="sub-style-segmented">
-              <button class="sub-style-btn active" data-sub-style="silver">银灰</button>
-              <button class="sub-style-btn" data-sub-style="gold">暖金</button>
-              <button class="sub-style-btn" data-sub-style="pill">胶囊</button>
-            </div>
+
+            <!-- SDH Filter -->
+            <button id="btn-toggle-sdh" class="toggle-row-button">
+              <div class="toggle-row-left">
+                <span class="toggle-row-title">过滤听力辅助 (SDH)</span>
+                <span class="toggle-row-desc">净化括号音效、叹词及说话人标签</span>
+              </div>
+              <span id="sdh-status-badge" class="cue-pill-badge">已开启</span>
+            </button>
           </div>
         </div>
 
-        <div class="divider"></div>
-
-        <!-- 2. SDH Filter Toggle -->
-        <button id="btn-toggle-sdh" class="action full">
-          ${icon('filter', 14)} <span>过滤括号听力辅助 (SDH)</span>
-          <span id="sdh-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
-        </button>
-
-        <div class="divider"></div>
-
-        <!-- 3. Subtitle Size Scaling -->
-        <div class="section">
-          <div class="section-head">
-            <div class="section-title">
-              ${icon('type', 14)} <span>字幕字号</span>
+        <!-- GROUP 3: 外观样式 (Appearance & Typography) -->
+        <div class="style-group">
+          <div class="style-group-head">
+            <span class="style-group-title">${icon('palette', 13)} <span>外观样式</span></span>
+          </div>
+          <div class="section-card" style="display:flex;flex-direction:column;gap:9px;">
+            <!-- Font Size -->
+            <div class="section-head">
+              <span class="sub-label">字号缩放比例</span>
+              <div class="size-controls">
+                <button id="small" class="icon-button step-circle" title="缩小字号" aria-label="缩小字号">
+                  ${icon('minus', 13)}
+                </button>
+                <span id="size" class="value size-value">100%</span>
+                <button id="big" class="icon-button step-circle" title="放大字号" aria-label="放大字号">
+                  ${icon('plus', 13)}
+                </button>
+              </div>
             </div>
-            <div class="size-controls">
-              <button id="small" class="icon-button" title="缩小字号" aria-label="缩小字号">
-                ${icon('minus', 13)}
+
+            <!-- Font Family -->
+            <div>
+              <div class="sub-label" style="margin-bottom:3px;">字体族 (Font Family)</div>
+              <select id="sel-font-family">
+                <option value="default">Netflix 原生 / 系统默认</option>
+                <option value="pingfang">苹方 / 微软雅黑 (现代黑体)</option>
+                <option value="songti">宋体 / 明体 (典雅衬线)</option>
+                <option value="kaiti">楷体 (舒展书法)</option>
+                <option value="yuanti">圆体 (温润圆黑)</option>
+                <option value="monospace">等宽字体 (SF Mono / Menlo)</option>
+                <option value="noto-sans">思源黑体 (Noto Sans SC)</option>
+                <option value="custom">自定义字体...</option>
+              </select>
+              <div id="wrap-custom-font" hidden style="margin-top:5px;">
+                <input type="text" id="inp-custom-font" placeholder="输入本机字体名 (例如 LXGW WenKai)" />
+              </div>
+            </div>
+
+            <!-- Font Weight -->
+            <div>
+              <div class="sub-label" style="margin-bottom:3px;">字重 (Font Weight)</div>
+              <div class="segmented">
+                <button class="weight-btn" data-weight="400">常规 (400)</button>
+                <button class="weight-btn" data-weight="500">适中 (500)</button>
+                <button class="weight-btn active" data-weight="600">半粗 (600)</button>
+                <button class="weight-btn" data-weight="700">粗体 (700)</button>
+              </div>
+            </div>
+
+            <!-- Vertical Position -->
+            <div>
+              <div class="section-head" style="margin-bottom:3px;">
+                <span class="sub-label">垂直位置 (底部边距)</span>
+                <span id="val-bottom" class="value">+0%</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <button id="btn-bottom-down" class="step-button" style="flex:1" title="下移字幕">− 2%</button>
+                <button id="btn-bottom-reset" class="step-button" style="flex:1" title="重置位置">默认位置</button>
+                <button id="btn-bottom-up" class="step-button" style="flex:1" title="上移字幕">+ 2%</button>
+              </div>
+            </div>
+
+            <!-- Style Sample & Reset -->
+            <div style="display:flex;flex-direction:column;gap:5px;margin-top:2px;">
+              <button id="sample" class="action full">
+                ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
               </button>
-              <span id="size" class="value size-value">100%</span>
-              <button id="big" class="icon-button" title="放大字号" aria-label="放大字号">
-                ${icon('plus', 13)}
+              <button id="defaultStyle" class="action full">
+                ${icon('reset', 14)} <span>恢复默认字幕样式</span>
               </button>
             </div>
           </div>
         </div>
-
-        <!-- 4. Subtitle Font & Weight -->
-        <div class="section">
-          <div class="section-head">
-            <div class="section-title">
-              ${icon('font', 14)} <span>字幕字体 (Font Family)</span>
-            </div>
-          </div>
-          <select id="sel-font-family">
-            <option value="default">Netflix 原生 / 系统默认</option>
-            <option value="pingfang">苹方 / 黑体 (无衬线)</option>
-            <option value="songti">宋体 / 明体 (衬线)</option>
-            <option value="kaiti">楷体 (Kaiti)</option>
-            <option value="yuanti">圆体 (Yuanti)</option>
-            <option value="monospace">等宽字体 (Monospace)</option>
-            <option value="noto-sans">思源黑体 (Noto Sans SC)</option>
-            <option value="custom">自定义字体...</option>
-          </select>
-          <div id="wrap-custom-font" hidden style="margin-top:6px;">
-            <input type="text" id="inp-custom-font" placeholder="输入本机字体名 (例如 LXGW WenKai)" />
-          </div>
-
-          <div class="section-head" style="margin-top:8px;">
-            <span style="font-size:10.5px;color:var(--cue-muted);">字重选择 (Font Weight)</span>
-          </div>
-          <div class="segmented">
-            <button class="weight-btn" data-weight="400">常规 (400)</button>
-            <button class="weight-btn" data-weight="500">适中 (500)</button>
-            <button class="weight-btn active" data-weight="600">半粗 (600)</button>
-            <button class="weight-btn" data-weight="700">粗体 (700)</button>
-          </div>
-        </div>
-
-        <!-- 5. Vertical Position Adjustment -->
-        <div class="section">
-          <div class="section-head">
-            <div class="section-title"><span>垂直位置 (底部距离微调)</span></div>
-            <span id="val-bottom" class="value">+0%</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            <button id="btn-bottom-down" class="step-button" style="flex:1" title="下移字幕">− 2%</button>
-            <button id="btn-bottom-reset" class="step-button" style="flex:1" title="重置位置">默认位置</button>
-            <button id="btn-bottom-up" class="step-button" style="flex:1" title="上移字幕">+ 2%</button>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <!-- 6. Sample & Restore Default Style -->
-        <button id="sample" class="action full">
-          ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
-        </button>
-
-        <button id="defaultStyle" class="action full">
-          ${icon('reset', 14)} <span>恢复默认字幕样式</span>
-        </button>
       </div>
 
       <div class="divider"></div>
@@ -3538,6 +3782,73 @@
       badgeAuto.textContent = autoOn ? '已开启' : '已关闭';
       badgeAuto.style.color = autoOn ? '#22c55e' : 'var(--cue-muted)';
       badgeAuto.style.background = autoOn ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
+    }
+
+    // Auto Translate Detailed Status Description
+    const autoDescEl = $('ai-auto-status-desc');
+    if (autoDescEl) {
+      if (!autoOn) {
+        autoDescEl.textContent = '已暂停自动评估 · 保留手动一键翻译与下载';
+        autoDescEl.style.color = 'var(--cue-muted)';
+      } else if (autoPausedForCurrentSession) {
+        autoDescEl.textContent = '本集已手动取消 · 本次播放暂停自动翻译';
+        autoDescEl.style.color = '#f59e0b';
+      } else if (autoEvaluationState.status === 'cached') {
+        const mName = autoEvaluationState.appliedVersion?.displayModel || autoEvaluationState.appliedVersion?.model || '中文字幕';
+        autoDescEl.textContent = `⚡ 已自动命中并载入缓存 (${mName})`;
+        autoDescEl.style.color = '#4ade80';
+      } else if (autoEvaluationState.status === 'no_chinese_needed') {
+        autoDescEl.textContent = '🟢 播放器已提供完整中文字幕，无需翻译';
+        autoDescEl.style.color = '#38bdf8';
+      } else if (autoEvaluationState.status === 'waiting_track') {
+        autoDescEl.textContent = '⏳ 等待播放器字幕轨道加载就绪...';
+        autoDescEl.style.color = 'var(--cue-muted)';
+      } else if (autoEvaluationState.status === 'waiting_activation') {
+        autoDescEl.textContent = '⚠️ 需在原生菜单短暂切换该语言激活网络流';
+        autoDescEl.style.color = '#fbbf24';
+      } else if (autoEvaluationState.status === 'capturing') {
+        autoDescEl.textContent = `📥 正在自动抓取 ${autoEvaluationState.sourceTrack?.label || '原生'} 字幕轨道...`;
+        autoDescEl.style.color = '#38bdf8';
+      } else if (autoEvaluationState.status === 'submitting') {
+        autoDescEl.textContent = '🚀 正在提交整集全量翻译任务...';
+        autoDescEl.style.color = '#e50914';
+      } else if (autoEvaluationState.status === 'translating') {
+        const pct = currentJobStatus?.percent?.toFixed?.(0) || '0';
+        autoDescEl.textContent = `🔄 正在后台并发翻译中 (${pct}%)...`;
+        autoDescEl.style.color = '#e50914';
+      } else if (autoEvaluationState.status === 'completed') {
+        autoDescEl.textContent = '✅ 自动翻译已完成并成功上屏';
+        autoDescEl.style.color = '#4ade80';
+      } else if (autoEvaluationState.status === 'failed') {
+        autoDescEl.textContent = `❌ ${autoEvaluationState.message || '自动评估失败'}`;
+        autoDescEl.style.color = '#f87171';
+      } else if (autoEvaluationState.status === 'no_source') {
+        autoDescEl.textContent = 'ℹ️ 无可用日/英字幕源，保留手动操作';
+        autoDescEl.style.color = 'var(--cue-muted)';
+      } else {
+        autoDescEl.textContent = '就绪 · 换集或播放时自动优先匹配中文缓存';
+        autoDescEl.style.color = 'var(--cue-muted)';
+      }
+    }
+
+    // Dynamic Badges for Collapsible Details
+    const sumModel = $('summary-model-badge');
+    if (sumModel) {
+      const curMod = getSelectedModel();
+      const curEff = getSelectedEffort();
+      sumModel.textContent = `${curMod} (${curEff})`;
+    }
+    const sumSource = $('summary-source-badge');
+    if (sumSource) {
+      const activeEntries = capturedEntries.filter((e) => e.videoId === activeVideoId && e.epoch === playbackEpoch);
+      const curEntry = activeEntries.find((e) => e.id === selectedEntryId);
+      if (curEntry) {
+        sumSource.textContent = `${curEntry.lang || '已抓取'} (${curEntry.count}条)`;
+      } else if (activeTrackId) {
+        sumSource.textContent = '轨道已选';
+      } else {
+        sumSource.textContent = '自动侦测';
+      }
     }
 
     // Episode Library UI Rendering
@@ -3863,14 +4174,8 @@
     };
   }
 
-  // Local File Upload Events
-  $('open').onclick = () => {
-    recordActivity();
-    $('file').click();
-  };
-
-  $('file').addEventListener('change', async (event) => {
-    const file = event.target.files?.[0];
+  // Local File Upload & Drag-and-Drop Handlers
+  async function handleLocalSubtitleFile(file) {
     if (!file) return;
 
     try {
@@ -3888,22 +4193,61 @@
         cancelAiJob(true);
       }
       activeMode = 'local';
+      activeTab = 'local';
       source = content;
       filename = file.name;
       cues = parsed;
       offset = 0;
-      statusMessage = '';
+      statusMessage = `已成功导入本地字幕：${file.name} (共 ${parsed.length} 条)`;
 
       save();
       refreshUI();
       update();
+      recordActivity();
     } catch (e) {
       statusMessage = '字幕读取失败';
       refreshUI();
       console.error('[Cue]', e);
-    } finally {
-      event.target.value = '';
     }
+  }
+
+  $('open').onclick = () => {
+    recordActivity();
+    $('file').click();
+  };
+
+  const dropZone = $('drop-zone');
+  if (dropZone) {
+    dropZone.onclick = (e) => {
+      if (e.target && e.target.closest('#open')) return;
+      recordActivity();
+      $('file').click();
+    };
+    dropZone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.add('dragover');
+    });
+    dropZone.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.remove('dragover');
+    });
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) handleLocalSubtitleFile(file);
+    });
+  }
+
+  $('file').addEventListener('change', async (event) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      await handleLocalSubtitleFile(file);
+    }
+    event.target.value = '';
   });
 
   // Tracks & Captured Entries Controls
