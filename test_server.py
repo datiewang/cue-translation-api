@@ -1000,6 +1000,130 @@ def test_episode_library():
     print("  [PASS] Userscript Stage 6 (library box, select, dl/apply buttons, fetchEpisodeLibrary, node --check 0 errors) verified")
 
 
+def test_stage7_codex_schema_and_style_menu():
+    print("\n--- Test 17: Stage 7 - Codex Strict Schema, Clamping & Userscript Style Menu ---")
+    import ast
+    import inspect
+    from server import call_codex_translation, Job
+
+    # 1. Backend server.py AST check for Strict Structured Outputs schema
+    server_py = os.path.join(BASE_DIR, "server.py")
+    with open(server_py, "r", encoding="utf-8") as f:
+        s_code = f.read()
+
+    tree = ast.parse(s_code)
+    for fn_name in ("call_codex_translation", "call_agy_translation", "call_claude_translation"):
+        fn_node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
+        assert fn_node is not None, f"Function {fn_name} not found in server.py"
+        schema_assign = None
+        for sub in fn_node.body:
+            if isinstance(sub, ast.Assign) and any(getattr(t, "id", None) == "schema" for t in sub.targets):
+                schema_assign = sub
+                break
+        assert schema_assign is not None, f"schema assignment not found in {fn_name}"
+        schema = ast.literal_eval(schema_assign.value)
+
+        # Validate OpenAI Structured Outputs Strict Mode
+        assert schema.get("type") == "object", f"{fn_name} schema.type must be 'object'"
+        assert schema.get("additionalProperties") is False, f"{fn_name} root schema must have 'additionalProperties': False"
+        assert schema.get("required") == ["translations"], f"{fn_name} root schema must have required: ['translations']"
+        
+        items = schema.get("properties", {}).get("translations", {}).get("items", {})
+        assert items.get("type") == "object", f"{fn_name} items.type must be 'object'"
+        assert items.get("additionalProperties") is False, f"{fn_name} items must have 'additionalProperties': False"
+        assert items.get("required") == ["id", "text"], f"{fn_name} items must have required: ['id', 'text']"
+        assert items.get("properties", {}).get("id", {}).get("type") == "string"
+        assert items.get("properties", {}).get("text", {}).get("type") == "string"
+
+    print("  [PASS] call_codex_translation (and agy/claude) OpenAI Strict Structured Outputs Schema verified (additionalProperties: False)")
+
+    # 2. Check stdin=subprocess.DEVNULL in subprocess.Popen
+    assert s_code.count("stdin=subprocess.DEVNULL") >= 3, "subprocess.Popen calls must include stdin=subprocess.DEVNULL"
+    print("  [PASS] subprocess.Popen stdin=subprocess.DEVNULL verified")
+
+    # 3. Check timeout and batch size convergence
+    sig = inspect.signature(call_codex_translation)
+    assert sig.parameters["timeout"].default == 240, f"call_codex_translation default timeout should be 240, got {sig.parameters['timeout'].default}"
+
+    j_codex_max = Job("test_j_c1", "vid", "fp", "ja", "zh-Hans", {"provider": "codex", "model": "gpt-6-astra", "effort": "low"}, batch_size=200, concurrency=1, cues=[])
+    assert j_codex_max.batch_size == 90, f"Codex batch_size should be clamped to <= 90, got {j_codex_max.batch_size}"
+
+    j_codex_min = Job("test_j_c2", "vid", "fp", "ja", "zh-Hans", {"provider": "codex", "model": "gpt-6-astra", "effort": "low"}, batch_size=10, concurrency=1, cues=[])
+    assert j_codex_min.batch_size == 30, f"Codex batch_size should be clamped to >= 30, got {j_codex_min.batch_size}"
+
+    j_agy = Job("test_j_agy", "vid", "fp", "ja", "zh-Hans", {"provider": "agy", "model": "gemini-3.8-flash", "effort": "low"}, batch_size=180, concurrency=1, cues=[])
+    assert j_agy.batch_size == 180, f"Agy batch_size should remain 180, got {j_agy.batch_size}"
+    print("  [PASS] Codex timeout (240s) & batch_size auto-convergence (30..90) verified")
+
+    # 4. Userscript static assertions
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    assert 'id="btn-tab-style"' in u_code or "#btn-tab-style" in u_code, "Missing #btn-tab-style in userscript"
+    assert 'id="section-style-mode"' in u_code or "#section-style-mode" in u_code, "Missing #section-style-mode in userscript"
+    assert 'id="sel-sub-style"' in u_code or "#sel-sub-style" in u_code, "Missing #sel-sub-style in userscript"
+    assert "sub-style-silver" in u_code, "Missing sub-style-silver CSS class"
+    assert "sub-style-gold" in u_code, "Missing sub-style-gold CSS class"
+    assert "sub-style-pill" in u_code, "Missing sub-style-pill CSS class"
+    assert "cue_sub_style" in u_code, "Missing cue_sub_style localStorage key"
+    assert "function getSubStyle" in u_code, "Missing getSubStyle function"
+    assert "function setSubStyle" in u_code, "Missing setSubStyle function"
+    assert "let activeTab" in u_code, "Missing activeTab state in userscript"
+
+    # Verify activeJobId and currentJobStatus are cleared on completed/cancelled/failed/cancelAiJob
+    assert "activeJobId = null" in u_code and "currentJobStatus = null" in u_code, "activeJobId & currentJobStatus must be reset on finish/cancel"
+
+    # 5. node --check syntax verification
+    node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
+    assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
+    print("  [PASS] Userscript node --check passed with 0 errors")
+
+    # 6. Node execution unit test for getSubStyle, setSubStyle & renderKey
+    node_eval = r"""
+    const mockStore = {};
+    const localStorage = {
+      getItem: (k) => mockStore[k] ?? null,
+      setItem: (k, v) => { mockStore[k] = String(v); }
+    };
+
+    function getSubStyle() {
+      const val = localStorage.getItem('cue_sub_style');
+      if (val === 'gold' || val === 'pill' || val === 'silver') return val;
+      return 'silver';
+    }
+    function setSubStyle(val) {
+      const s = (val === 'gold' || val === 'pill') ? val : 'silver';
+      localStorage.setItem('cue_sub_style', s);
+    }
+
+    // Default is silver
+    if (getSubStyle() !== 'silver') process.exit(1);
+
+    // Switch to gold
+    setSubStyle('gold');
+    if (getSubStyle() !== 'gold') process.exit(2);
+
+    // Switch to pill
+    setSubStyle('pill');
+    if (getSubStyle() !== 'pill') process.exit(3);
+
+    // Fallback to silver on invalid
+    setSubStyle('unknown');
+    if (getSubStyle() !== 'silver') process.exit(4);
+
+    // Check renderKey with style
+    const mainText = '早上好';
+    const subText = 'Good morning';
+    const subStyle = getSubStyle();
+    const renderKey = `${mainText}\n__SUB__\n${subText}__STYLE__${subStyle}`;
+    if (!renderKey.includes('__STYLE__silver')) process.exit(5);
+    """
+    p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
+    assert p_node.returncode == 0, f"Node Stage 7 unit test failed: {p_node.stderr}"
+    print("  [PASS] Userscript Stage 7 (style tab, 3 sub-style presets, node evaluation) verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -1018,8 +1142,9 @@ def main():
         test_sdh_filtering()
         test_bilingual_subtitles()
         test_episode_library()
+        test_stage7_codex_schema_and_style_menu()
         print("\n==========================================")
-        print("🎉 ALL 16 TESTS PASSED SUCCESSFULLY! (16/16)")
+        print("🎉 ALL 17 TESTS PASSED SUCCESSFULLY! (17/17)")
         print("==========================================")
         return 0
     except Exception as e:

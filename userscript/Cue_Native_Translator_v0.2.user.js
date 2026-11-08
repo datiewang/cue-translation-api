@@ -56,6 +56,7 @@
 
   // ===== Shared Subtitle State =====
   let activeMode = 'ai'; // 'local' | 'ai'
+  let activeTab = 'ai'; // 'ai' | 'local' | 'style'
   let activeKey = '';
   let cues = []; // Global shared cues array for #caption rendering
   let source = '';
@@ -214,6 +215,15 @@
   function setBilingualMode(val) {
     localStorage.setItem('cue_bilingual_mode', val ? 'true' : 'false');
   }
+  function getSubStyle() {
+    const val = localStorage.getItem('cue_sub_style');
+    if (val === 'gold' || val === 'pill' || val === 'silver') return val;
+    return 'silver';
+  }
+  function setSubStyle(val) {
+    const s = (val === 'gold' || val === 'pill') ? val : 'silver';
+    localStorage.setItem('cue_sub_style', s);
+  }
 
   const DEFAULT_PROVIDERS = [
     {
@@ -359,6 +369,13 @@
     `,
     plus: `
       <path d="M12 5v14M5 12h14"/>
+    `,
+    palette: `
+      <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/>
+      <circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/>
+      <circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/>
+      <circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>
+      <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>
     `
   };
 
@@ -774,12 +791,13 @@
     }
 
     const bilingual = getBilingualMode();
+    const subStyle = getSubStyle();
     const showSub = bilingual && Boolean(subText) && subText !== mainText;
-    const renderKey = `${mainText}\n__SUB__\n${showSub ? subText : ''}`;
+    const renderKey = `${mainText}\n__SUB__\n${showSub ? subText : ''}__STYLE__${subStyle}`;
 
     if (renderKey !== lastText) {
       if (showSub) {
-        caption.innerHTML = `<span class="cue-line-main">${h(mainText)}</span><span class="cue-line-sub">${h(subText)}</span>`;
+        caption.innerHTML = `<span class="cue-line-main">${h(mainText)}</span><span class="cue-line-sub sub-style-${h(subStyle)}">${h(subText)}</span>`;
       } else {
         caption.innerHTML = `<span class="cue-line-main">${h(mainText)}</span>`;
         // caption.textContent = text;
@@ -1503,6 +1521,8 @@
         if (data.status === 'completed') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
+          activeJobId = null;
+          currentJobStatus = null;
           applyTranslatedCues(rawCues, data.translations || []);
           statusMessage = `翻译完成！已自动更新当前屏幕字幕（共 ${data.translations?.length || 0} 条）。`;
           refreshUI();
@@ -1512,11 +1532,15 @@
         } else if (data.status === 'cancelled') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
+          activeJobId = null;
+          currentJobStatus = null;
           statusMessage = '任务已取消。';
           refreshUI();
         } else if (data.status === 'failed') {
           clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
+          activeJobId = null;
+          currentJobStatus = null;
           statusMessage = `翻译失败: ${data.error || '未知错误'}`;
           refreshUI();
         } else {
@@ -1539,6 +1563,8 @@
       fetch(`${endpoint}/jobs/${activeJobId}/cancel`, { method: 'POST', headers, mode: 'cors' });
       if (pollIntervalTimer) clearInterval(pollIntervalTimer);
       pollIntervalTimer = null;
+      activeJobId = null;
+      currentJobStatus = null;
       statusMessage = '已取消翻译任务。';
       refreshUI();
     } catch (e) {
@@ -1668,6 +1694,47 @@
         font-weight: 400;
         letter-spacing: 0.01em;
         text-shadow: 0 0 5px rgba(0,0,0,0.95), 0 1px 3px rgba(0,0,0,0.95);
+      }
+
+      #caption .cue-line-sub.sub-style-silver {
+        display: block;
+        font-size: 0.68em;
+        line-height: 1.22;
+        margin-top: 0.22em;
+        color: rgba(235, 235, 242, 0.86);
+        font-weight: 400;
+        background: transparent;
+        padding: 0;
+        border-radius: 0;
+        text-shadow: 0 0 5px rgba(0,0,0,0.95), 0 1px 3px rgba(0,0,0,0.95);
+      }
+
+      #caption .cue-line-sub.sub-style-gold {
+        display: block;
+        font-size: 0.70em;
+        line-height: 1.22;
+        margin-top: 0.24em;
+        color: rgba(253, 224, 71, 0.94);
+        font-weight: 500;
+        background: transparent;
+        padding: 0;
+        border-radius: 0;
+        text-shadow: 0 0 6px rgba(0,0,0,0.98), 0 2px 4px rgba(0,0,0,0.95);
+      }
+
+      #caption .cue-line-sub.sub-style-pill {
+        display: inline-block;
+        font-size: 0.66em;
+        line-height: 1.25;
+        margin-top: 0.26em;
+        color: rgba(244, 244, 248, 0.96);
+        font-weight: 450;
+        background: rgba(15, 16, 20, 0.66);
+        padding: 2px 10px;
+        border-radius: 6px;
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+        text-shadow: 0 1px 2px rgba(0,0,0,0.9);
       }
 
       /* Floating Capsule Trigger */
@@ -1802,14 +1869,15 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        gap: 6px;
+        gap: 4px;
         border: 0;
         border-radius: 7px;
-        padding: 7px 4px;
-        font-size: 11.5px;
+        padding: 6px 2px;
+        font-size: 11px;
         color: var(--cue-muted);
         background: transparent;
         transition: all .15s ease;
+        white-space: nowrap;
       }
 
       .mode-btn.active {
@@ -2054,13 +2122,16 @@
         </button>
       </div>
 
-      <!-- Mode Switcher: Mutually Exclusive [ 📁 导入字幕 | 🤖 AI 字幕 ] -->
+      <!-- Mode & Tab Switcher: [ 🤖 AI 字幕 | 📁 本地字幕 | 🎨 样式菜单 ] -->
       <div class="mode-switcher">
         <button id="btn-mode-ai" class="mode-btn active">
           ${icon('sparkles', 13)} <span>AI 智能字幕</span>
         </button>
         <button id="btn-mode-local" class="mode-btn">
           ${icon('upload', 13)} <span>本地导入字幕</span>
+        </button>
+        <button id="btn-tab-style" class="mode-btn">
+          ${icon('palette', 13)} <span>样式菜单</span>
         </button>
       </div>
 
@@ -2171,103 +2242,139 @@
         <div id="localFileName" class="file-name">支持本地拖拽或导入</div>
       </div>
 
-      <!-- COMMON SUBTITLE STYLE CONTROLS (Applies to active cues) -->
-      <div class="section">
-        <div class="section-head">
-          <div class="section-title">
-            ${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span>
+      <!-- COMMON SUBTITLE TIMING OFFSET (Shown in AI and Local mode) -->
+      <div id="section-timing-controls">
+        <div class="section">
+          <div class="section-head">
+            <div class="section-title">
+              ${icon('clock', 14)} <span>时间偏移 (Option + [ / ])</span>
+            </div>
+            <span id="offset" class="value">+0.0s</span>
           </div>
-          <span id="offset" class="value">+0.0s</span>
-        </div>
-        <div class="offset-controls">
-          <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5</button>
-          <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1</button>
-          <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1</button>
-          <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5</button>
-        </div>
-      </div>
-
-      <div class="section">
-        <div class="section-head">
-          <div class="section-title">
-            ${icon('type', 14)} <span>字幕字号</span>
-          </div>
-          <div class="size-controls">
-            <button id="small" class="icon-button" title="缩小字号" aria-label="缩小字号">
-              ${icon('minus', 13)}
-            </button>
-            <span id="size" class="value size-value">100%</span>
-            <button id="big" class="icon-button" title="放大字号" aria-label="放大字号">
-              ${icon('plus', 13)}
-            </button>
+          <div class="offset-controls">
+            <button id="minus5" class="step-button" title="字幕提前 0.5 秒">−0.5</button>
+            <button id="minus1" class="step-button" title="字幕提前 0.1 秒">−0.1</button>
+            <button id="plus1" class="step-button" title="字幕延后 0.1 秒">+0.1</button>
+            <button id="plus5" class="step-button" title="字幕延后 0.5 秒">+0.5</button>
           </div>
         </div>
       </div>
 
-      <!-- NEW: FONT FAMILY & WEIGHT CONTROLS -->
-      <div class="section">
-        <div class="section-head">
-          <div class="section-title">
-            ${icon('font', 14)} <span>字幕字体 (Font Family)</span>
+      <!-- MODE 3: STYLE MENU -->
+      <div id="section-style-mode" hidden>
+        <!-- 1. Bilingual Subtitles Toggle & Sub-style Presets -->
+        <div class="section" style="margin-top:0;">
+          <div class="section-head">
+            <div class="section-title">
+              ${icon('captions', 14)} <span>双语字幕设置</span>
+            </div>
+          </div>
+          <button id="btn-toggle-bilingual" class="action full" style="margin-bottom:8px;">
+            ${icon('captions', 14)} <span>双语字幕 (底部显示原文小字)</span>
+            <span id="bilingual-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
+          </button>
+
+          <div id="wrap-sub-style" style="margin-bottom:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <label style="font-size:10.5px;color:var(--cue-muted);">副字幕样式预设 (下方原文)</label>
+            </div>
+            <select id="sel-sub-style" style="margin-bottom:6px;">
+              <option value="silver">经典银灰 · 柔和电影感 (默认)</option>
+              <option value="gold">暖金撞色 · 经典黄白双语</option>
+              <option value="pill">磨砂胶囊 · 沉浸学习底衬</option>
+            </select>
+            <div class="segmented" id="sub-style-segmented">
+              <button class="sub-style-btn active" data-sub-style="silver">银灰</button>
+              <button class="sub-style-btn" data-sub-style="gold">暖金</button>
+              <button class="sub-style-btn" data-sub-style="pill">胶囊</button>
+            </div>
           </div>
         </div>
-        <select id="sel-font-family">
-          <option value="default">Netflix 原生 / 系统默认</option>
-          <option value="pingfang">苹方 / 黑体 (无衬线)</option>
-          <option value="songti">宋体 / 明体 (衬线)</option>
-          <option value="kaiti">楷体 (Kaiti)</option>
-          <option value="yuanti">圆体 (Yuanti)</option>
-          <option value="monospace">等宽字体 (Monospace)</option>
-          <option value="noto-sans">思源黑体 (Noto Sans SC)</option>
-          <option value="custom">自定义字体...</option>
-        </select>
-        <div id="wrap-custom-font" hidden style="margin-top:6px;">
-          <input type="text" id="inp-custom-font" placeholder="输入本机字体名 (例如 LXGW WenKai)" />
+
+        <div class="divider"></div>
+
+        <!-- 2. SDH Filter Toggle -->
+        <button id="btn-toggle-sdh" class="action full">
+          ${icon('filter', 14)} <span>过滤括号听力辅助 (SDH)</span>
+          <span id="sdh-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
+        </button>
+
+        <div class="divider"></div>
+
+        <!-- 3. Subtitle Size Scaling -->
+        <div class="section">
+          <div class="section-head">
+            <div class="section-title">
+              ${icon('type', 14)} <span>字幕字号</span>
+            </div>
+            <div class="size-controls">
+              <button id="small" class="icon-button" title="缩小字号" aria-label="缩小字号">
+                ${icon('minus', 13)}
+              </button>
+              <span id="size" class="value size-value">100%</span>
+              <button id="big" class="icon-button" title="放大字号" aria-label="放大字号">
+                ${icon('plus', 13)}
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div class="section-head" style="margin-top:8px;">
-          <span style="font-size:10.5px;color:var(--cue-muted);">字重选择 (Font Weight)</span>
+        <!-- 4. Subtitle Font & Weight -->
+        <div class="section">
+          <div class="section-head">
+            <div class="section-title">
+              ${icon('font', 14)} <span>字幕字体 (Font Family)</span>
+            </div>
+          </div>
+          <select id="sel-font-family">
+            <option value="default">Netflix 原生 / 系统默认</option>
+            <option value="pingfang">苹方 / 黑体 (无衬线)</option>
+            <option value="songti">宋体 / 明体 (衬线)</option>
+            <option value="kaiti">楷体 (Kaiti)</option>
+            <option value="yuanti">圆体 (Yuanti)</option>
+            <option value="monospace">等宽字体 (Monospace)</option>
+            <option value="noto-sans">思源黑体 (Noto Sans SC)</option>
+            <option value="custom">自定义字体...</option>
+          </select>
+          <div id="wrap-custom-font" hidden style="margin-top:6px;">
+            <input type="text" id="inp-custom-font" placeholder="输入本机字体名 (例如 LXGW WenKai)" />
+          </div>
+
+          <div class="section-head" style="margin-top:8px;">
+            <span style="font-size:10.5px;color:var(--cue-muted);">字重选择 (Font Weight)</span>
+          </div>
+          <div class="segmented">
+            <button class="weight-btn" data-weight="400">常规 (400)</button>
+            <button class="weight-btn" data-weight="500">适中 (500)</button>
+            <button class="weight-btn active" data-weight="600">半粗 (600)</button>
+            <button class="weight-btn" data-weight="700">粗体 (700)</button>
+          </div>
         </div>
-        <div class="segmented">
-          <button class="weight-btn" data-weight="400">常规 (400)</button>
-          <button class="weight-btn" data-weight="500">适中 (500)</button>
-          <button class="weight-btn active" data-weight="600">半粗 (600)</button>
-          <button class="weight-btn" data-weight="700">粗体 (700)</button>
+
+        <!-- 5. Vertical Position Adjustment -->
+        <div class="section">
+          <div class="section-head">
+            <div class="section-title"><span>垂直位置 (底部距离微调)</span></div>
+            <span id="val-bottom" class="value">+0%</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button id="btn-bottom-down" class="step-button" style="flex:1" title="下移字幕">− 2%</button>
+            <button id="btn-bottom-reset" class="step-button" style="flex:1" title="重置位置">默认位置</button>
+            <button id="btn-bottom-up" class="step-button" style="flex:1" title="上移字幕">+ 2%</button>
+          </div>
         </div>
+
+        <div class="divider"></div>
+
+        <!-- 6. Sample & Restore Default Style -->
+        <button id="sample" class="action full">
+          ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
+        </button>
+
+        <button id="defaultStyle" class="action full">
+          ${icon('reset', 14)} <span>恢复默认字幕样式</span>
+        </button>
       </div>
-
-      <!-- NEW: VERTICAL POSITION ADJUSTMENT -->
-      <div class="section">
-        <div class="section-head">
-          <div class="section-title"><span>垂直位置 (底部距离微调)</span></div>
-          <span id="val-bottom" class="value">+0%</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <button id="btn-bottom-down" class="step-button" style="flex:1" title="下移字幕">− 2%</button>
-          <button id="btn-bottom-reset" class="step-button" style="flex:1" title="重置位置">默认位置</button>
-          <button id="btn-bottom-up" class="step-button" style="flex:1" title="上移字幕">+ 2%</button>
-        </div>
-      </div>
-
-      <div class="divider"></div>
-
-      <button id="btn-toggle-bilingual" class="action full">
-        ${icon('captions', 14)} <span>双语字幕 (底部显示原文小字)</span>
-        <span id="bilingual-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
-      </button>
-
-      <button id="btn-toggle-sdh" class="action full">
-        ${icon('filter', 14)} <span>过滤括号听力辅助 (SDH)</span>
-        <span id="sdh-status-badge" style="margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.08);color:var(--cue-muted);">已开启</span>
-      </button>
-
-      <button id="sample" class="action full">
-        ${icon('pipette', 14)} <span>采样 Netflix 原生字幕样式</span>
-      </button>
-
-      <button id="defaultStyle" class="action full">
-        ${icon('reset', 14)} <span>恢复默认字幕样式</span>
-      </button>
 
       <div class="divider"></div>
 
@@ -2354,10 +2461,15 @@
     }
 
     // Mode Switcher buttons & sections
-    $('btn-mode-ai').classList.toggle('active', activeMode === 'ai');
-    $('btn-mode-local').classList.toggle('active', activeMode === 'local');
-    $('section-ai-mode').hidden = activeMode !== 'ai';
-    $('section-local-mode').hidden = activeMode !== 'local';
+    $('btn-mode-ai').classList.toggle('active', activeTab === 'ai');
+    $('btn-mode-local').classList.toggle('active', activeTab === 'local');
+    $('btn-tab-style').classList.toggle('active', activeTab === 'style');
+    $('section-ai-mode').hidden = activeTab !== 'ai';
+    $('section-local-mode').hidden = activeTab !== 'local';
+    $('section-style-mode').hidden = activeTab !== 'style';
+    if ($('section-timing-controls')) {
+      $('section-timing-controls').hidden = activeTab === 'style';
+    }
 
     // Episode Library UI Rendering
     const libBox = $('ai-library-box');
@@ -2497,6 +2609,15 @@
       bilingualBtn.classList.toggle('active', bilingualActive);
     }
 
+    // Sub-style preset select & segmented buttons
+    const curSubStyle = getSubStyle();
+    if ($('sel-sub-style')) {
+      $('sel-sub-style').value = curSubStyle;
+    }
+    shadow.querySelectorAll('.sub-style-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.subStyle === curSubStyle);
+    });
+
     // SDH Filter state
     const sdhActive = getFilterSdh();
     const sdhBadge = $('sdh-status-badge');
@@ -2587,6 +2708,7 @@
   // ===== Mode Switcher Events (Mutually Exclusive) =====
   $('btn-mode-ai').onclick = () => {
     activeMode = 'ai';
+    activeTab = 'ai';
     refreshUI();
     save();
     recordActivity();
@@ -2594,11 +2716,20 @@
 
   $('btn-mode-local').onclick = () => {
     activeMode = 'local';
+    activeTab = 'local';
     cancelAiJob();
     refreshUI();
     save();
     recordActivity();
   };
+
+  if ($('btn-tab-style')) {
+    $('btn-tab-style').onclick = () => {
+      activeTab = 'style';
+      refreshUI();
+      recordActivity();
+    };
+  }
 
   // Local File Upload Events
   $('open').onclick = () => {
@@ -2818,6 +2949,29 @@
       recordActivity();
     };
   }
+
+  // Subtitle Style Preset
+  if ($('sel-sub-style')) {
+    $('sel-sub-style').onchange = (e) => {
+      setSubStyle(e.target.value);
+      lastText = null;
+      render();
+      update();
+      recordActivity();
+    };
+  }
+  shadow.querySelectorAll('.sub-style-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const s = btn.dataset.subStyle;
+      if (s) {
+        setSubStyle(s);
+        lastText = null;
+        render();
+        update();
+        recordActivity();
+      }
+    };
+  });
 
   // SDH Toggle
   $('btn-toggle-sdh').onclick = () => {

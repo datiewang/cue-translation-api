@@ -794,11 +794,13 @@ def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effo
                         "id": {"type": "string"},
                         "text": {"type": "string"}
                     },
-                    "required": ["id", "text"]
+                    "required": ["id", "text"],
+                    "additionalProperties": False
                 }
             }
         },
-        "required": ["translations"]
+        "required": ["translations"],
+        "additionalProperties": False
     }
     cmd = [
         AGY_PATH,
@@ -811,6 +813,7 @@ def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effo
     ]
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True
@@ -851,7 +854,7 @@ def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effo
     raise ValueError(f"Unable to extract translations from agy response: {stdout[:500]}")
 
 
-def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort: str = "low", timeout: int = 180, proc_tracker: ProcTracker = None, model: str = None):
+def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort: str = "low", timeout: int = 240, proc_tracker: ProcTracker = None, model: str = None):
     import tempfile
     m_base = model or model_base
     m_effort = effort or "low"
@@ -877,11 +880,13 @@ def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort:
                         "id": {"type": "string"},
                         "text": {"type": "string"}
                     },
-                    "required": ["id", "text"]
+                    "required": ["id", "text"],
+                    "additionalProperties": False
                 }
             }
         },
-        "required": ["translations"]
+        "required": ["translations"],
+        "additionalProperties": False
     }
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as sf:
         sf.write(json.dumps(schema))
@@ -903,6 +908,7 @@ def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort:
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True
@@ -966,11 +972,13 @@ def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", ef
                         "id": {"type": "string"},
                         "text": {"type": "string"}
                     },
-                    "required": ["id", "text"]
+                    "required": ["id", "text"],
+                    "additionalProperties": False
                 }
             }
         },
-        "required": ["translations"]
+        "required": ["translations"],
+        "additionalProperties": False
     }
 
     cmd = [
@@ -986,6 +994,7 @@ def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", ef
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True
@@ -1330,7 +1339,10 @@ class Job:
         self.model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         self.model = self.model_spec.cache_model_key
         self.overwrite = overwrite
-        self.batch_size = max(50, min(250, batch_size))
+        if self.model_spec.provider == "codex":
+            self.batch_size = max(30, min(90, batch_size))
+        else:
+            self.batch_size = max(50, min(250, batch_size))
         self.concurrency = max(1, min(3, concurrency))
         self.cues = cues
         self.total_cues = len(cues)
