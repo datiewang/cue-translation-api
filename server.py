@@ -1396,13 +1396,16 @@ class Job:
         self.cues = cues
         self.total_cues = len(cues)
         
-        # Fast first batch (30 cues) if total_cues > 40
+        # Stage 15: Fast first micro-batch (5 cues) + smooth transition batch (25 cues)
         self.batches = []
-        if self.total_cues > 40:
-            first_n = min(30, self.total_cues)
-            batch_slices = [cues[0:first_n]]
-            for i in range(first_n, self.total_cues, std_batch_size):
+        if self.total_cues > 8:
+            first_n = 5
+            second_n = min(25, self.total_cues - first_n)
+            batch_slices = [cues[0:first_n], cues[first_n:first_n + second_n]]
+            for i in range(first_n + second_n, self.total_cues, std_batch_size):
                 batch_slices.append(cues[i:i + std_batch_size])
+        elif self.total_cues > 5:
+            batch_slices = [cues[0:5], cues[5:]]
         else:
             batch_slices = []
             for i in range(0, self.total_cues, std_batch_size):

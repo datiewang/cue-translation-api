@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.8
+// @version      0.3.9
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -17,7 +17,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.8';
+  const VERSION = '0.3.9';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -201,6 +201,54 @@
   }
   function setAutoTranslate(val) {
     localStorage.setItem('cue_auto_translate', val ? 'true' : 'false');
+  }
+  function getAutoPauseUntilReady() {
+    const raw = localStorage.getItem('cue_auto_pause_until_ready');
+    if (raw === null) return true; // 默认开启保护
+    return raw === 'true';
+  }
+  function setAutoPauseUntilReady(val) {
+    localStorage.setItem('cue_auto_pause_until_ready', val ? 'true' : 'false');
+  }
+  function getWorkMode() {
+    return localStorage.getItem('cue_work_mode') || 'hub';
+  }
+  function setWorkMode(val) {
+    localStorage.setItem('cue_work_mode', val === 'direct' ? 'direct' : 'hub');
+  }
+  function getDirectProvider() {
+    return localStorage.getItem('cue_direct_provider') || 'deepseek';
+  }
+  function setDirectProvider(val) {
+    localStorage.setItem('cue_direct_provider', val);
+  }
+  function getDirectApiKey() {
+    return localStorage.getItem('cue_direct_api_key') || '';
+  }
+  function setDirectApiKey(val) {
+    localStorage.setItem('cue_direct_api_key', val);
+  }
+  function getDirectBaseUrl() {
+    const custom = localStorage.getItem('cue_direct_base_url');
+    if (custom) return custom;
+    const prov = getDirectProvider();
+    if (prov === 'deepseek') return 'https://api.deepseek.com/v1';
+    if (prov === 'openai') return 'https://api.openai.com/v1';
+    return 'https://api.deepseek.com/v1';
+  }
+  function setDirectBaseUrl(val) {
+    localStorage.setItem('cue_direct_base_url', val);
+  }
+  function getDirectModel() {
+    const custom = localStorage.getItem('cue_direct_model');
+    if (custom) return custom;
+    const prov = getDirectProvider();
+    if (prov === 'deepseek') return 'deepseek-chat';
+    if (prov === 'openai') return 'gpt-4o-mini';
+    return 'deepseek-chat';
+  }
+  function setDirectModel(val) {
+    localStorage.setItem('cue_direct_model', val);
   }
   function getFontFamilyChoice() {
     return localStorage.getItem('cue_font_family_choice') || 'default';
@@ -658,14 +706,32 @@
     }
 
     const curVid = ident.id;
+    const sameVidTransition = (curVid === activeVideoId && curVid !== null && curVid !== '');
+
     if (curVid !== activeVideoId || playbackIdentityStatus !== ident.status) {
+      const prevStatus = playbackIdentityStatus;
+      playbackIdentityStatus = ident.status;
+
+      // URL 预测抢跑过渡处理：当相同剧集从 unconfirmed 确认为 confirmed 时，保留已在内存中就绪的字幕和 epoch
+      if (sameVidTransition && prevStatus === 'unconfirmed' && ident.status === 'confirmed') {
+        currentEpisodeMeta = extractEpisodeMeta();
+        if (cues.length === 0) {
+          restore(curVid);
+          void fetchEpisodeLibrary(curVid, playbackEpoch);
+          if (getAutoTranslate() && activeMode === 'ai') {
+            void evaluateAutoTranslation();
+          }
+        }
+        refreshUI();
+        return;
+      }
+
       playbackEpoch++;
       const currentEpoch = playbackEpoch;
       cancelAiJob();
 
       activeVideoId = curVid;
       activeKey = curVid;
-      playbackIdentityStatus = ident.status;
       isAutoCreatedJob = false;
       invalidateAutoEvaluation();
       autoPausedForCurrentSession = false;
@@ -690,6 +756,11 @@
         if (getAutoTranslate() && activeMode === 'ai') {
           void evaluateAutoTranslation();
         }
+      } else if (ident.status === 'unconfirmed' && ident.urlVid) {
+        // Stage 15: 第 0 秒立即触发预查缓存（URL-Driven Speculative Cache Hit）
+        restore(ident.urlVid);
+        void fetchEpisodeLibrary(ident.urlVid, currentEpoch, true);
+        statusMessage = `已识别 URL 剧集 ID (${ident.urlVid})，正在抢跑查验缓存…`;
       } else {
         statusMessage = '播放身份识别中（待确认），已暂停自动提交与写库。';
       }
@@ -1062,6 +1133,72 @@
     applyCaptionStyle();
   }
 
+  // ===== Auto-Pause Buffer Until Ready State & Controls =====
+  let autoPauseBufferActive = false;
+  let autoPauseBufferTimer = null;
+  let isWaitingFirstMicroBatch = false;
+
+  function showBufferToast(text) {
+    if (!shadow) return;
+    let toast = shadow.getElementById('cue-buffer-toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'cue-buffer-toast';
+      toast.className = 'cue-buffer-toast';
+      shadow.appendChild(toast);
+    }
+    toast.textContent = text || '🍿 正在就绪开场字幕 (预计 ~1 秒)...';
+    toast.classList.add('show');
+    toast.removeAttribute('hidden');
+  }
+
+  function hideBufferToast() {
+    if (!shadow) return;
+    const toast = shadow.getElementById('cue-buffer-toast');
+    if (toast) {
+      toast.classList.remove('show');
+      toast.setAttribute('hidden', '');
+    }
+  }
+
+  function triggerAutoPauseBuffer() {
+    const v = getVideo();
+    if (!v) return;
+    if (autoPauseBufferActive) return;
+
+    autoPauseBufferActive = true;
+    try {
+      v.pause();
+    } catch (e) {}
+
+    showBufferToast('🍿 正在就绪开场字幕 (预计 ~1 秒)...');
+
+    if (autoPauseBufferTimer) clearTimeout(autoPauseBufferTimer);
+    // 超时防死锁：若超过 4 秒未出结果（网络异常），自动放行
+    autoPauseBufferTimer = setTimeout(() => {
+      dismissAutoPauseBuffer('timeout');
+    }, 4000);
+  }
+
+  function dismissAutoPauseBuffer(reason) {
+    if (autoPauseBufferTimer) {
+      clearTimeout(autoPauseBufferTimer);
+      autoPauseBufferTimer = null;
+    }
+    isWaitingFirstMicroBatch = false;
+    hideBufferToast();
+
+    if (autoPauseBufferActive) {
+      autoPauseBufferActive = false;
+      const v = getVideo();
+      if (v && v.paused) {
+        try {
+          v.play().catch(() => {});
+        } catch (e) {}
+      }
+    }
+  }
+
   // ===== Fullscreen & Mounting =====
   function ensureMounted() {
     if (!host) return;
@@ -1085,7 +1222,15 @@
     const caption = shadow.getElementById('caption');
     if (!caption) return;
 
-    if (!video || !cues.length || !isCurrentVideoConfirmed()) {
+    // Auto-Pause Buffer Until Ready Check
+    if (getAutoTranslate() && getAutoPauseUntilReady() && isWaitingFirstMicroBatch && !autoPauseBufferActive) {
+      if (video && video.currentTime < 1.0 && !video.paused) {
+        triggerAutoPauseBuffer();
+      }
+    }
+
+    const ident = detectVideoIdentity();
+    if (!video || !cues.length || ident.status === 'conflict' || (!isCurrentVideoConfirmed() && !ident.urlVid)) {
       if (lastText !== '') {
         caption.textContent = '';
         lastText = '';
@@ -1829,11 +1974,32 @@
     });
   }
 
-  async function fetchEpisodeLibrary(videoId, expectedEpoch) {
+  async function fetchVersionCuesAndApply(ver, videoId, epoch) {
+    if (!ver || !ver.versionId) return;
+    try {
+      const endpoint = getApiEndpoint();
+      const token = getApiToken();
+      const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+      if (token) headers['X-Cue-Token'] = token;
+      const resp = await fetch(`${endpoint}/library/${encodeURIComponent(ver.versionId)}`, { headers, mode: 'cors' });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data.cues) && data.cues.length > 0) {
+          ver.cues = data.cues;
+          if (epoch === playbackEpoch && (videoId === activeVideoId || detectVideoIdentity().urlVid === videoId) && cues.length === 0) {
+            applyLibraryVersion(ver, true);
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  async function fetchEpisodeLibrary(videoId, expectedEpoch, allowUnconfirmed = false) {
     if (!videoId || !/^\d+$/.test(String(videoId))) {
       videoId = activeVideoId;
     }
-    if (!videoId || !/^\d+$/.test(String(videoId)) || !isCurrentVideoConfirmed()) {
+    const ident = detectVideoIdentity();
+    if (!videoId || !/^\d+$/.test(String(videoId)) || ident.status === 'conflict' || (!isCurrentVideoConfirmed() && !allowUnconfirmed)) {
       episodeVersions = [];
       refreshUI();
       return [];
@@ -1875,7 +2041,7 @@
     }
     lastLibraryFetchError = remoteFailed ? remoteErr : null;
 
-    if (videoId !== activeVideoId || epochAtStart !== playbackEpoch || !isCurrentVideoConfirmed()) {
+    if ((videoId !== activeVideoId && !allowUnconfirmed) || epochAtStart !== playbackEpoch || (ident.status === 'conflict') || (!isCurrentVideoConfirmed() && !allowUnconfirmed)) {
       console.log('[Cue] Discarding library response for outdated episode', videoId);
       return [];
     }
@@ -1904,20 +2070,43 @@
       localStorage.setItem(localKey, JSON.stringify(merged));
     } catch (e) {}
 
+    // Stage 15: 如果处于抢跑查验状态且命中中文缓存，立即在内存中完成准备，0 毫秒贴上双语字幕
+    if (allowUnconfirmed && cues.length === 0 && activeMode !== 'local') {
+      const bestCache = findBestCachedChineseVersion(merged, videoId);
+      if (bestCache) {
+        if (Array.isArray(bestCache.cues) && bestCache.cues.length > 0) {
+          applyLibraryVersion(bestCache, true);
+        } else if (bestCache.versionId) {
+          void fetchVersionCuesAndApply(bestCache, videoId, epochAtStart);
+        }
+      }
+    }
+
     refreshUI();
     return merged;
   }
 
-  function applyLibraryVersion(ver) {
+  function applyLibraryVersion(ver, allowSpeculative = false) {
     if (!ver || !Array.isArray(ver.cues) || ver.cues.length === 0) {
       statusMessage = '该版本无可用字幕数据';
       refreshUI();
       return false;
     }
-    if (!activeVideoId || (ver.videoId && String(ver.videoId) !== String(activeVideoId)) || !isCurrentVideoConfirmed()) {
-      statusMessage = !isCurrentVideoConfirmed()
+    const ident = detectVideoIdentity();
+    if (!activeVideoId || (ver.videoId && String(ver.videoId) !== String(activeVideoId))) {
+      statusMessage = (!isCurrentVideoConfirmed() && !allowSpeculative)
         ? '播放身份未就绪或存在冲突，无法应用版本库字幕。'
         : `版本不匹配：所选版本属于剧集 ${ver.videoId}，当前正在播放 ${activeVideoId}`;
+      refreshUI();
+      return false;
+    }
+    if (!isCurrentVideoConfirmed() && !allowSpeculative) {
+      statusMessage = '播放身份未就绪或存在冲突，无法应用版本库字幕。';
+      refreshUI();
+      return false;
+    }
+    if (ident.status === 'conflict') {
+      statusMessage = '播放身份冲突，已禁止应用版本库字幕。';
       refreshUI();
       return false;
     }
@@ -2244,6 +2433,31 @@
           return;
         }
 
+        if (getWorkMode() === 'direct') {
+          const apiKey = getDirectApiKey();
+          if (!apiKey) {
+            autoEvaluationState.status = 'failed';
+            autoEvaluationState.message = '未配置直连 API Key，已暂停自动翻译';
+            statusMessage = autoEvaluationState.message;
+            refreshUI();
+            return;
+          }
+          isAutoCreatedJob = true;
+          activeMode = 'ai';
+          filename = `AI · 简体中文 · Direct/${getDirectModel()} [自动]`;
+          if (getAutoPauseUntilReady()) {
+            isWaitingFirstMicroBatch = true;
+          }
+          autoEvaluationState.status = 'translating';
+          refreshUI();
+          void runDirectTranslation(rawCues, targetLang, curVid, curEpoch, true);
+          return;
+        }
+
+        if (getAutoPauseUntilReady()) {
+          isWaitingFirstMicroBatch = true;
+        }
+
         const payload = {
           schema: 'cue-job-request-v1',
           videoId: curVid,
@@ -2323,6 +2537,9 @@
         if (jobData.status === 'completed') {
           applyTranslatedCues(rawCues, jobData.translations || [], curVid, curEpoch);
           statusMessage = `自动翻译秒级完成（命中缓存，共 ${jobData.translations?.length || 0} 条）！`;
+          if (autoPauseBufferActive) {
+            dismissAutoPauseBuffer('ready');
+          }
           autoEvaluationState.status = 'completed';
           refreshUI();
           save();
@@ -2383,6 +2600,218 @@
     refreshUI();
   }
 
+  // ===== Stage 15: Pure Frontend Direct Translation Mode (Dual-Track Architecture) =====
+  let activeDirectAbortController = null;
+  let isDirectTranslating = false;
+
+  async function directApiTranslateBatch(batchCues, targetLang, apiKey, baseUrl, model, signal) {
+    if (!apiKey) {
+      throw new Error('未配置直连 API Key，请在服务连接配置中填写');
+    }
+    const cleanBaseUrl = (baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
+    const cleanModel = model || 'deepseek-chat';
+    const cleanTargetLang = targetLang || 'zh-Hans';
+
+    const systemPrompt = `你是一名专业影视字幕翻译家。请将输入的 cues 数组准确翻译成自然、口语化、符合影视字幕习惯的 ${cleanTargetLang}。
+严格遵守规范：
+1. 只翻译 cues 的 text 字段，保留所有 id；严禁合并、拆分、调换或新增字幕。
+2. 每条字幕译文必须输出为紧凑的单行文本，严禁在译文文本中包含 \\n 或 \\\\n 换行符。
+3. 必须输出 JSON 格式，根对象包含 translations 数组，每个元素包含 id 与 text 字段：
+{"translations": [{"id": "...", "text": "..."}]}`;
+
+    const userPrompt = `输入 cues (共 ${batchCues.length} 条):\n${JSON.stringify(batchCues.map((c) => ({ id: c.id, text: cleanSubtitleText(c.text) })))}`;
+
+    const reqBody = {
+      model: cleanModel,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ],
+      response_format: { type: 'json_object' },
+      temperature: 0.3
+    };
+
+    const resp = await fetch(`${cleanBaseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(reqBody),
+      signal
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`直连 API 请求失败 (HTTP ${resp.status}): ${errText}`);
+    }
+
+    const data = await resp.json();
+    const rawContent = data?.choices?.[0]?.message?.content;
+    if (!rawContent) {
+      throw new Error('直连 API 返回内容为空');
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawContent);
+    } catch (e) {
+      const m = rawContent.match(/\{[\s\S]*\}/);
+      if (m) {
+        parsed = JSON.parse(m[0]);
+      } else {
+        throw new Error(`解析 API 返回 JSON 失败: ${rawContent.slice(0, 150)}`);
+      }
+    }
+
+    let list = parsed.translations;
+    if (!Array.isArray(list)) {
+      if (Array.isArray(parsed)) list = parsed;
+      else if (Array.isArray(parsed.cues)) list = parsed.cues;
+      else throw new Error('API 返回数据未包含 translations 数组');
+    }
+
+    return list.map((item) => ({
+      id: String(item.id || ''),
+      text: cleanSubtitleText(item.text || '')
+    }));
+  }
+
+  function saveDirectToLocalLibrary(videoId, model, targetLang, cueList) {
+    if (!videoId || !cueList || !cueList.length) return;
+    const localKey = `cue_lib_${videoId}`;
+    let list = [];
+    try {
+      const raw = localStorage.getItem(localKey);
+      if (raw) list = JSON.parse(raw);
+      if (!Array.isArray(list)) list = [];
+    } catch (e) {}
+
+    const newVer = {
+      versionId: `direct_${Date.now()}`,
+      videoId: String(videoId),
+      provider: 'direct',
+      model: model,
+      displayModel: `Direct · ${model}`,
+      targetLanguage: targetLang,
+      cues: cueList,
+      createdAt: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      updatedAt: new Date().toISOString().replace('T', ' ').substring(0, 19)
+    };
+
+    const filtered = list.filter((v) => !(v.provider === 'direct' && v.model === model && (v.targetLanguage || v.target_lang) === targetLang));
+    filtered.unshift(newVer);
+    const pruned = filtered.slice(0, 3);
+    try {
+      localStorage.setItem(localKey, JSON.stringify(pruned));
+    } catch (e) {}
+  }
+
+  async function runDirectTranslation(rawCues, targetLang, curVid, curEpoch, isAuto = false) {
+    if (!rawCues || !rawCues.length) return;
+    const apiKey = getDirectApiKey();
+    if (!apiKey) {
+      statusMessage = '未配置直连 API Key，无法使用纯前端直连模式';
+      refreshUI();
+      return;
+    }
+    const baseUrl = getDirectBaseUrl();
+    const model = getDirectModel();
+
+    if (activeDirectAbortController) {
+      try {
+        activeDirectAbortController.abort();
+      } catch (e) {}
+    }
+    activeDirectAbortController = new AbortController();
+    const signal = activeDirectAbortController.signal;
+    isDirectTranslating = true;
+
+    // 首批 5 句极速微批次切分
+    const batches = [];
+    if (rawCues.length > 8) {
+      batches.push(rawCues.slice(0, 5));
+      const secondBatch = rawCues.slice(5, Math.min(30, rawCues.length));
+      batches.push(secondBatch);
+      for (let i = 30; i < rawCues.length; i += 50) {
+        batches.push(rawCues.slice(i, i + 50));
+      }
+    } else if (rawCues.length > 5) {
+      batches.push(rawCues.slice(0, 5));
+      batches.push(rawCues.slice(5));
+    } else {
+      batches.push(rawCues.slice());
+    }
+
+    currentJobStatus = {
+      completedBatches: 0,
+      totalBatches: batches.length,
+      completedCues: 0,
+      totalCues: rawCues.length,
+      percent: 0,
+      elapsedSec: 0,
+      message: `直连模式 (${model}): 正在并发翻译首批微批次 (1/${batches.length})...`
+    };
+    refreshUI();
+
+    const allTranslations = [];
+    const t0 = Date.now();
+
+    try {
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        if (signal.aborted || curVid !== activeVideoId || curEpoch !== playbackEpoch) {
+          throw new Error('任务已取消');
+        }
+
+        const bCues = batches[bIdx];
+        currentJobStatus.message = `直连模式 (${model}): 正在并发翻译第 ${bIdx + 1}/${batches.length} 批...`;
+        refreshUI();
+
+        const bTrans = await directApiTranslateBatch(bCues, targetLang, apiKey, baseUrl, model, signal);
+        allTranslations.push(...bTrans);
+
+        currentJobStatus.completedBatches = bIdx + 1;
+        currentJobStatus.completedCues = allTranslations.length;
+        currentJobStatus.percent = Math.round((allTranslations.length / rawCues.length) * 100);
+        currentJobStatus.elapsedSec = Math.round((Date.now() - t0) / 1000);
+
+        // 立即增量渲染到画面
+        applyTranslatedCues(rawCues, allTranslations, curVid, curEpoch);
+        update();
+
+        // 首批微批次完成，立刻放行视频播放
+        if (bIdx === 0 && autoPauseBufferActive) {
+          dismissAutoPauseBuffer('ready');
+        }
+
+        refreshUI();
+      }
+
+      isDirectTranslating = false;
+      activeDirectAbortController = null;
+      currentJobStatus = null;
+      statusMessage = `直连翻译完成！已更新全部字幕（共 ${allTranslations.length} 条）。`;
+      autoEvaluationState.status = 'completed';
+
+      saveDirectToLocalLibrary(curVid, model, targetLang, cues);
+      save();
+      refreshUI();
+      void fetchEpisodeLibrary(curVid, curEpoch);
+    } catch (e) {
+      isDirectTranslating = false;
+      activeDirectAbortController = null;
+      if (signal.aborted || e.message === '任务已取消') {
+        statusMessage = '直连任务已取消';
+      } else {
+        statusMessage = `直连翻译异常: ${e.message || String(e)}`;
+        autoEvaluationState.status = 'failed';
+        autoEvaluationState.message = statusMessage;
+      }
+      dismissAutoPauseBuffer('error');
+      refreshUI();
+    }
+  }
+
   // ---------------- AI Subtitle Workflow ----------------
   async function startAiTranslation() {
     activeMode = 'ai';
@@ -2441,12 +2870,27 @@
       return;
     }
 
+    const targetLang = getTargetLanguage();
+
+    if (getWorkMode() === 'direct') {
+      const apiKey = getDirectApiKey();
+      if (!apiKey) {
+        statusMessage = '未配置直连 API Key，请在服务连接配置中填写';
+        refreshUI();
+        return;
+      }
+      filename = `AI · ${targetLang} · Direct/${getDirectModel()}`;
+      statusMessage = `正在启动纯前端直连翻译 (${getDirectModel()}，共 ${rawCues.length} 条)...`;
+      refreshUI();
+      void runDirectTranslation(rawCues, targetLang, curVid, curEpoch, false);
+      return;
+    }
+
     const endpoint = getApiEndpoint();
     const token = getApiToken();
     const provider = getSelectedProvider();
     const model = getSelectedModel();
     const effort = getSelectedEffort();
-    const targetLang = getTargetLanguage();
     const fingerprint = await sha256Text(entry.text);
 
     let srcLang = 'ja';
@@ -2576,9 +3020,9 @@
     const vidAtStart = expectedVideoId || activeVideoId;
     const epochAtStart = expectedEpoch ?? playbackEpoch;
 
-    pollIntervalTimer = setInterval(async () => {
+    const doPoll = async () => {
       if (vidAtStart !== activeVideoId || epochAtStart !== playbackEpoch || activeJobId !== jobId) {
-        clearInterval(pollIntervalTimer);
+        if (pollIntervalTimer) clearInterval(pollIntervalTimer);
         pollIntervalTimer = null;
         return;
       }
@@ -2589,7 +3033,7 @@
         if (!resp.ok) return;
 
         if (vidAtStart !== activeVideoId || epochAtStart !== playbackEpoch || activeJobId !== jobId) {
-          clearInterval(pollIntervalTimer);
+          if (pollIntervalTimer) clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
           return;
         }
@@ -2598,34 +3042,46 @@
         currentJobStatus = data.progress;
 
         if (data.status === 'completed') {
-          clearInterval(pollIntervalTimer);
+          if (pollIntervalTimer) clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
           activeJobId = null;
           currentJobStatus = null;
           applyTranslatedCues(rawCues, data.translations || [], vidAtStart, epochAtStart);
           statusMessage = `翻译完成！已自动更新当前屏幕字幕（共 ${data.translations?.length || 0} 条）。`;
+          if (autoPauseBufferActive) {
+            dismissAutoPauseBuffer('ready');
+          }
           refreshUI();
           save();
           update();
           void fetchEpisodeLibrary(vidAtStart, epochAtStart);
         } else if (data.status === 'cancelled') {
-          clearInterval(pollIntervalTimer);
+          if (pollIntervalTimer) clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
           activeJobId = null;
           currentJobStatus = null;
           statusMessage = '任务已取消。';
+          if (autoPauseBufferActive) {
+            dismissAutoPauseBuffer('cancel');
+          }
           refreshUI();
         } else if (data.status === 'failed') {
-          clearInterval(pollIntervalTimer);
+          if (pollIntervalTimer) clearInterval(pollIntervalTimer);
           pollIntervalTimer = null;
           activeJobId = null;
           currentJobStatus = null;
           statusMessage = `翻译失败: ${data.error || '未知错误'}`;
+          if (autoPauseBufferActive) {
+            dismissAutoPauseBuffer('failed');
+          }
           refreshUI();
         } else {
           if (Array.isArray(data.translations) && data.translations.length > 0) {
             applyTranslatedCues(rawCues, data.translations, vidAtStart, epochAtStart);
             update();
+            if (autoPauseBufferActive) {
+              dismissAutoPauseBuffer('ready');
+            }
           }
           statusMessage = data.progress?.message || '正在后台并发翻译中...';
           refreshUI();
@@ -2633,11 +3089,23 @@
       } catch (e) {
         console.warn('[Cue] Poll error:', e);
       }
-    }, 1000);
+    };
+
+    // 开场首批 5 句极速微批次：350ms 抢先轮询，后续 850ms 定期刷新
+    setTimeout(doPoll, 350);
+    pollIntervalTimer = setInterval(doPoll, 850);
   }
 
   function cancelAiJob(isAutoCancel = false) {
     invalidateAutoEvaluation();
+    dismissAutoPauseBuffer('cancel');
+    if (activeDirectAbortController) {
+      try {
+        activeDirectAbortController.abort();
+      } catch (e) {}
+      activeDirectAbortController = null;
+      isDirectTranslating = false;
+    }
     const jobToCancel = activeJobId;
     if (pollIntervalTimer) {
       clearInterval(pollIntervalTimer);
@@ -3411,9 +3879,36 @@
         white-space: pre-line;
         overflow-wrap: anywhere;
       }
+
+      .cue-buffer-toast {
+        position: fixed;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        background: rgba(20, 21, 24, 0.92);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        color: #f3f4f6;
+        padding: 10px 22px;
+        border-radius: 9999px;
+        font-size: 13.5px;
+        font-weight: 550;
+        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.6);
+        pointer-events: none;
+        user-select: none;
+        z-index: 2147483647;
+        transition: opacity 0.25s ease, transform 0.25s ease;
+        opacity: 0;
+      }
+      .cue-buffer-toast.show {
+        opacity: 1;
+        display: block !important;
+      }
     </style>
 
     <div id="caption"></div>
+    <div id="cue-buffer-toast" class="cue-buffer-toast" hidden>🍿 正在就绪开场字幕 (预计 ~1 秒)...</div>
 
     <button id="toggle" aria-label="Cue 字幕设置" title="Cue">
       ${icon('captions', 17)}
@@ -3483,6 +3978,13 @@
           </div>
           <div id="auto-translate-target-label" style="font-size:9.5px;color:var(--cue-muted);margin-top:3px;">
             目标语言：简体中文 (zh-Hans) · 优先级：有效缓存 > 日语 > 英语
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.06);">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-size:10.5px;color:var(--cue-text);" title="开播时若为全新无缓存剧集，微暂停片头约1秒等待首批微批次就绪，防止漏听开场对白">
+              <input type="checkbox" id="chk-auto-pause-ready" style="cursor:pointer;accent-color:#e50914;">
+              <span>开播字幕就绪保护 (Auto-Pause)</span>
+            </label>
+            <span id="auto-pause-ready-badge" class="cue-pill-badge">已开启</span>
           </div>
         </div>
 
@@ -3591,17 +4093,52 @@
           <details id="ai-config-details" class="cue-details">
             <summary class="cue-details-summary">
               ${icon('font', 13)}
-              <span>服务连接配置 (API & Token)</span>
+              <span>AI 服务连接配置 (私有 Hub / 直连)</span>
             </summary>
             <div class="cue-details-body">
               <div style="margin-top:4px;display:flex;flex-direction:column;gap:5px;">
                 <div>
-                  <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">API 服务地址</label>
-                  <input id="ai-api-endpoint" type="text" placeholder="http://127.0.0.1:18092" style="font-size:10.5px;padding:4px 6px;">
+                  <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">运行架构模式</label>
+                  <select id="ai-work-mode" style="font-size:10.5px;padding:3px 6px;">
+                    <option value="hub">模式 A：私有服务中心 (Steam Machine / 自建 Hub)</option>
+                    <option value="direct">模式 B：纯前端直连模式 (零后端 · 适合独立用户)</option>
+                  </select>
                 </div>
-                <div>
-                  <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">访问令牌 (Token)</label>
-                  <input id="ai-api-token" type="password" placeholder="输入 X-Cue-Token" style="font-size:10.5px;padding:4px 6px;">
+
+                <!-- Hub Mode Fields -->
+                <div id="config-hub-fields" style="display:flex;flex-direction:column;gap:5px;">
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">API 服务地址</label>
+                    <input id="ai-api-endpoint" type="text" placeholder="http://127.0.0.1:18092" style="font-size:10.5px;padding:4px 6px;">
+                  </div>
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">访问令牌 (Token)</label>
+                    <input id="ai-api-token" type="password" placeholder="输入 X-Cue-Token" style="font-size:10.5px;padding:4px 6px;">
+                  </div>
+                </div>
+
+                <!-- Direct Mode Fields -->
+                <div id="config-direct-fields" hidden style="display:flex;flex-direction:column;gap:5px;">
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">直连服务商</label>
+                    <select id="direct-provider" style="font-size:10.5px;padding:3px 6px;">
+                      <option value="deepseek">DeepSeek (推荐 · 价格实惠)</option>
+                      <option value="openai">OpenAI (GPT-4o mini 等)</option>
+                      <option value="custom">自定义兼容接口 (Custom OpenAI-compatible)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">直连 API Key (本地保存，保护隐私)</label>
+                    <input id="direct-api-key" type="password" placeholder="输入 API Key (如 sk-...)" style="font-size:10.5px;padding:4px 6px;">
+                  </div>
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">Base URL</label>
+                    <input id="direct-base-url" type="text" placeholder="https://api.deepseek.com/v1" style="font-size:10.5px;padding:4px 6px;">
+                  </div>
+                  <div>
+                    <label style="display:block;font-size:9.5px;color:var(--cue-muted);margin-bottom:1px;">模型名称</label>
+                    <input id="direct-model" type="text" placeholder="deepseek-chat" style="font-size:10.5px;padding:4px 6px;">
+                  </div>
                 </div>
               </div>
             </div>
@@ -3883,6 +4420,17 @@
       badgeAuto.style.background = autoOn ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
     }
 
+    // Auto Pause Until Ready switch & badge
+    const autoPauseOn = getAutoPauseUntilReady();
+    const chkAutoPause = $('chk-auto-pause-ready');
+    if (chkAutoPause) chkAutoPause.checked = autoPauseOn;
+    const badgeAutoPause = $('auto-pause-ready-badge');
+    if (badgeAutoPause) {
+      badgeAutoPause.textContent = autoPauseOn ? '已开启' : '已关闭';
+      badgeAutoPause.style.color = autoPauseOn ? '#22c55e' : 'var(--cue-muted)';
+      badgeAutoPause.style.background = autoPauseOn ? 'rgba(34,197,94,0.15)' : 'rgba(255,255,255,0.08)';
+    }
+
     // Auto Translate Detailed Status Description
     const autoDescEl = $('ai-auto-status-desc');
     if (autoDescEl) {
@@ -4075,6 +4623,24 @@
       $('ai-api-token').value = getApiToken();
     }
 
+    // Work Mode & Direct API Configuration Fields
+    const curWorkMode = getWorkMode();
+    if ($('ai-work-mode')) $('ai-work-mode').value = curWorkMode;
+    if ($('config-hub-fields')) $('config-hub-fields').hidden = curWorkMode !== 'hub';
+    if ($('config-direct-fields')) $('config-direct-fields').hidden = curWorkMode !== 'direct';
+
+    const dirProv = getDirectProvider();
+    if ($('direct-provider')) $('direct-provider').value = dirProv;
+    if ($('direct-api-key') && shadow.activeElement !== $('direct-api-key')) {
+      $('direct-api-key').value = getDirectApiKey();
+    }
+    if ($('direct-base-url') && shadow.activeElement !== $('direct-base-url')) {
+      $('direct-base-url').value = getDirectBaseUrl();
+    }
+    if ($('direct-model') && shadow.activeElement !== $('direct-model')) {
+      $('direct-model').value = getDirectModel();
+    }
+
     if (activeMode === 'local') {
       $('localFileName').textContent = filename || '支持本地拖拽或导入 .srt / .vtt';
       $('localFileName').title = filename || '';
@@ -4095,7 +4661,7 @@
 
     // Progress box
     const progBox = $('ai-progress-box');
-    if (activeJobId && currentJobStatus && currentJobStatus.status !== 'completed' && currentJobStatus.percent < 100) {
+    if ((activeJobId || isDirectTranslating) && currentJobStatus && currentJobStatus.status !== 'completed' && currentJobStatus.percent < 100) {
       progBox.hidden = false;
       const realPct = currentJobStatus.totalCues > 0
         ? Math.min(99.0, Math.max(0, (currentJobStatus.completedCues / currentJobStatus.totalCues) * 100))
@@ -4510,6 +5076,57 @@
     };
   }
 
+  // Auto Pause Until Ready Switch
+  if ($('chk-auto-pause-ready')) {
+    $('chk-auto-pause-ready').onchange = (e) => {
+      setAutoPauseUntilReady(Boolean(e.target.checked));
+      refreshUI();
+      recordActivity();
+    };
+  }
+
+  // Work Mode & Direct Mode Configuration
+  if ($('ai-work-mode')) {
+    $('ai-work-mode').onchange = (e) => {
+      setWorkMode(e.target.value);
+      refreshUI();
+      recordActivity();
+    };
+  }
+  if ($('direct-provider')) {
+    $('direct-provider').onchange = (e) => {
+      const prov = e.target.value;
+      setDirectProvider(prov);
+      if (prov === 'deepseek') {
+        setDirectBaseUrl('https://api.deepseek.com/v1');
+        setDirectModel('deepseek-chat');
+      } else if (prov === 'openai') {
+        setDirectBaseUrl('https://api.openai.com/v1');
+        setDirectModel('gpt-4o-mini');
+      }
+      refreshUI();
+      recordActivity();
+    };
+  }
+  if ($('direct-api-key')) {
+    $('direct-api-key').oninput = (e) => {
+      setDirectApiKey(e.target.value.trim());
+      recordActivity();
+    };
+  }
+  if ($('direct-base-url')) {
+    $('direct-base-url').onchange = (e) => {
+      setDirectBaseUrl(e.target.value.trim());
+      recordActivity();
+    };
+  }
+  if ($('direct-model')) {
+    $('direct-model').onchange = (e) => {
+      setDirectModel(e.target.value.trim());
+      recordActivity();
+    };
+  }
+
   // Timing Offset (in Style Menu)
   if ($('minus5')) $('minus5').onclick = () => adjustOffset(-0.5);
   if ($('minus1')) $('minus1').onclick = () => adjustOffset(-0.1);
@@ -4735,7 +5352,26 @@
       getFilterSdh,
       setFilterSdh,
       getBilingualMode,
-      setBilingualMode
+      setBilingualMode,
+      // Stage 15 additions
+      getAutoPauseUntilReady,
+      setAutoPauseUntilReady,
+      getWorkMode,
+      setWorkMode,
+      getDirectProvider,
+      setDirectProvider,
+      getDirectApiKey,
+      setDirectApiKey,
+      getDirectBaseUrl,
+      setDirectBaseUrl,
+      getDirectModel,
+      setDirectModel,
+      directApiTranslateBatch,
+      runDirectTranslation,
+      triggerAutoPauseBuffer,
+      dismissAutoPauseBuffer,
+      isAutoPauseBufferActive: () => autoPauseBufferActive,
+      isWaitingFirstMicroBatch: () => isWaitingFirstMicroBatch
     };
   }
 

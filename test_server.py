@@ -1611,8 +1611,8 @@ def test_stage11_auto_translation_and_style_migration():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
-    assert any(v in u_code for v in ("VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("@version      0.3.9", "@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("VERSION = '0.3.9'", "VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
@@ -2373,8 +2373,8 @@ def test_stage14_settings_persistence():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert "@version      0.3.8" in u_code, "Userscript @version must be 0.3.8"
-    assert "VERSION = '0.3.8'" in u_code, "Userscript VERSION constant must be 0.3.8"
+    assert any(v in u_code for v in ("@version      0.3.9", "@version      0.3.8")), "Userscript @version must be 0.3.9 or 0.3.8"
+    assert any(v in u_code for v in ("VERSION = '0.3.9'", "VERSION = '0.3.8'")), "Userscript VERSION constant must be 0.3.9 or 0.3.8"
     assert "cue_font_scale" in u_code, "cue_font_scale localStorage key must exist"
     assert "function getFontScale" in u_code, "getFontScale function must exist"
     assert "function setFontScale" in u_code, "setFontScale function must exist"
@@ -2729,6 +2729,377 @@ def test_stage14_settings_persistence():
     print("  [PASS] Font scale, panel position, details open, active tab & reset defaults 100% verified")
 
 
+def test_stage15_micro_batch_speculative_cache_and_direct_mode():
+    print("\n--- Test 22: Stage 15 - Fast First 5-Cue Micro-Batch, Speculative Cache & Direct Mode ---")
+    from server import Job
+
+    # 1. Backend micro-batch slicing verification (Job.__init__)
+    # a) Flash model (180 cues)
+    cues_180 = [{"id": f"c_{i}", "text": f"text_{i}"} for i in range(180)]
+    job_flash = Job("j_flash", "vid", "fp", "ja", "zh-Hans", "gemini-3.8-flash-low", batch_size=180, concurrency=3, cues=cues_180)
+    assert len(job_flash.batches[0]["cues"]) == 5, f"Flash first batch must be exactly 5 cues, got {len(job_flash.batches[0]['cues'])}"
+    assert len(job_flash.batches[1]["cues"]) == 25, f"Flash second batch must be 25 cues, got {len(job_flash.batches[1]['cues'])}"
+    for b in job_flash.batches[2:]:
+        assert len(b["cues"]) <= 100, f"Flash subsequent batch must be <= 100 cues, got {len(b['cues'])}"
+    assert sum(len(b["cues"]) for b in job_flash.batches) == 180, "Total cues count across batches must equal 180"
+
+    # b) Claude model (120 cues)
+    cues_120 = [{"id": f"c_{i}", "text": f"text_{i}"} for i in range(120)]
+    job_claude = Job("j_claude", "vid", "fp", "ja", "zh-Hans", "claude-sonnet-5-5-low", batch_size=80, concurrency=3, cues=cues_120)
+    assert len(job_claude.batches[0]["cues"]) == 5, f"Claude first batch must be exactly 5 cues, got {len(job_claude.batches[0]['cues'])}"
+    assert len(job_claude.batches[1]["cues"]) == 25, f"Claude second batch must be 25 cues, got {len(job_claude.batches[1]['cues'])}"
+    for b in job_claude.batches[2:]:
+        assert len(b["cues"]) <= 50, f"Claude subsequent batch must be <= 50 cues, got {len(b['cues'])}"
+    assert sum(len(b["cues"]) for b in job_claude.batches) == 120
+
+    # c) Boundary: 7 cues
+    cues_7 = [{"id": f"c_{i}", "text": f"text_{i}"} for i in range(7)]
+    job_7 = Job("j_7", "vid", "fp", "ja", "zh-Hans", "gemini-3.8-flash-low", batch_size=80, concurrency=3, cues=cues_7)
+    assert len(job_7.batches) == 2
+    assert len(job_7.batches[0]["cues"]) == 5
+    assert len(job_7.batches[1]["cues"]) == 2
+
+    # d) Boundary: 5 cues
+    cues_5 = [{"id": f"c_{i}", "text": f"text_{i}"} for i in range(5)]
+    job_5 = Job("j_5", "vid", "fp", "ja", "zh-Hans", "gemini-3.8-flash-low", batch_size=80, concurrency=3, cues=cues_5)
+    assert len(job_5.batches) == 1
+    assert len(job_5.batches[0]["cues"]) == 5
+    print("  [PASS] Backend 5-cue micro-batch and 25-cue transition slicing verified")
+
+    # 2. Userscript static assertions
+    script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
+    downloads_path = "/home/deck/Downloads/Cue_Native_Translator_v0.2.user.js"
+    assert os.path.exists(script_path), f"Userscript not found: {script_path}"
+
+    with open(script_path, "r", encoding="utf-8") as f:
+        u_code = f.read()
+
+    assert "@version      0.3.9" in u_code, "Userscript @version must be 0.3.9"
+    assert "VERSION = '0.3.9'" in u_code, "Userscript VERSION constant must be 0.3.9"
+    assert "@author       datiewang" in u_code, "Userscript @author must be datiewang"
+    assert "cue_auto_pause_until_ready" in u_code, "Userscript must contain cue_auto_pause_until_ready key"
+    assert "function getAutoPauseUntilReady" in u_code, "Userscript must define getAutoPauseUntilReady"
+    assert "function setAutoPauseUntilReady" in u_code, "Userscript must define setAutoPauseUntilReady"
+    assert "cue_work_mode" in u_code, "Userscript must contain cue_work_mode key"
+    assert "function getWorkMode" in u_code, "Userscript must define getWorkMode"
+    assert "function setWorkMode" in u_code, "Userscript must define setWorkMode"
+    assert "function directApiTranslateBatch" in u_code, "Userscript must define directApiTranslateBatch"
+    assert "function runDirectTranslation" in u_code, "Userscript must define runDirectTranslation"
+    assert "function saveDirectToLocalLibrary" in u_code, "Userscript must define saveDirectToLocalLibrary"
+    assert "function triggerAutoPauseBuffer" in u_code, "Userscript must define triggerAutoPauseBuffer"
+    assert "function dismissAutoPauseBuffer" in u_code, "Userscript must define dismissAutoPauseBuffer"
+    assert "cue-buffer-toast" in u_code, "Userscript must define cue-buffer-toast element and styles"
+    assert "chk-auto-pause-ready" in u_code, "Userscript must contain #chk-auto-pause-ready checkbox"
+    assert "ai-work-mode" in u_code, "Userscript must contain #ai-work-mode selector"
+    assert "direct-provider" in u_code, "Userscript must contain #direct-provider selector"
+    assert "direct-api-key" in u_code, "Userscript must contain #direct-api-key input"
+    assert "direct-base-url" in u_code, "Userscript must contain #direct-base-url input"
+    assert "direct-model" in u_code, "Userscript must contain #direct-model input"
+    assert "response_format" in u_code and ("json_object" in u_code), "Direct mode must require structured JSON output"
+    print("  [PASS] Userscript v0.3.9 static structure, dual-track UI and function signatures verified")
+
+    # 3. Downloads mirror verification
+    if os.path.exists(downloads_path):
+        import hashlib
+        def sha256_file(p):
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                h.update(f.read())
+            return h.hexdigest()
+        assert sha256_file(script_path) == sha256_file(downloads_path), "Downloads copy must match repository script SHA256"
+        print("  [PASS] Downloads copy SHA256 strictly matches repository userscript")
+
+    # 4. Node.js evaluation simulation
+    node_test_code = f"""
+    (async () => {{
+    const fs = require('fs');
+    const vm = require('vm');
+    const assert = require('assert');
+
+    const scriptPath = {json.dumps(script_path)};
+    const scriptCode = fs.readFileSync(scriptPath, 'utf-8');
+
+    const storage = {{}};
+    const elements = {{}};
+
+    const mockElement = (id = '') => {{
+      const el = {{
+        id,
+        style: {{}},
+        classList: {{
+          classes: new Set(),
+          add(c) {{ this.classes.add(c); }},
+          remove(c) {{ this.classes.delete(c); }},
+          toggle(c, v) {{ if (v === undefined) v = !this.classes.has(c); if (v) this.classes.add(c); else this.classes.delete(c); return v; }},
+          contains(c) {{ return this.classes.has(c); }}
+        }},
+        appendChild(child) {{ return child; }},
+        removeChild(child) {{ return child; }},
+        replaceWith() {{}},
+        remove() {{}},
+        setAttribute() {{}},
+        getAttribute() {{ return ''; }},
+        removeAttribute() {{}},
+        querySelectorAll() {{ return []; }},
+        querySelector() {{ return null; }},
+        getElementById(childId) {{
+          if (!elements[childId]) elements[childId] = mockElement(childId);
+          return elements[childId];
+        }},
+        addEventListener() {{}},
+        removeEventListener() {{}},
+        textContent: '',
+        innerHTML: '',
+        value: '',
+        checked: false,
+        hidden: false,
+        dataset: {{}},
+        attachShadow() {{
+          return {{
+            getElementById(childId) {{
+              if (!elements[childId]) elements[childId] = mockElement(childId);
+              return elements[childId];
+            }},
+            querySelectorAll() {{ return []; }},
+            querySelector() {{ return null; }},
+            appendChild(child) {{ return child; }},
+            activeElement: null
+          }};
+        }}
+      }};
+      if (id) elements[id] = el;
+      return el;
+    }};
+
+    let mockFetchCalls = [];
+    const mockFetch = async (url, options = {{}}) => {{
+      mockFetchCalls.push({{ url, options }});
+      if (url.includes('/chat/completions')) {{
+        const auth = options.headers?.Authorization;
+        assert.ok(auth && auth.includes('Bearer '), 'Must include Bearer token in direct API call');
+        const reqBody = JSON.parse(options.body);
+        assert.strictEqual(reqBody.response_format?.type, 'json_object', 'Must require json_object format');
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            choices: [{{
+              message: {{
+                content: JSON.stringify({{
+                  translations: [
+                    {{ id: 'c_0', text: '你好' }},
+                    {{ id: 'c_1', text: '早上好' }},
+                    {{ id: 'c_2', text: '晚上好' }},
+                    {{ id: 'c_3', text: '再见' }},
+                    {{ id: 'c_4', text: '明天见' }}
+                  ]
+                }})
+              }}
+            }}]
+          }})
+        }};
+      }}
+      if (url.includes('/library')) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{ versions: [] }})
+        }};
+      }}
+      return {{
+        ok: true,
+        status: 200,
+        json: async () => ({{}})
+      }};
+    }};
+
+    let videoPaused = true;
+    let videoCurrentTime = 0.5;
+    let videoPlayCalls = 0;
+    let videoPauseCalls = 0;
+
+    const mockVideo = Object.assign(mockElement('video'), {{
+      clientWidth: 1920,
+      clientHeight: 1080,
+      get currentTime() {{ return videoCurrentTime; }},
+      set currentTime(v) {{ videoCurrentTime = v; }},
+      get paused() {{ return videoPaused; }},
+      play: async () => {{ videoPaused = false; videoPlayCalls++; }},
+      pause: () => {{ videoPaused = true; videoPauseCalls++; }}
+    }});
+
+    class MockXHR {{
+      constructor() {{
+        this.listeners = {{}};
+        this.status = 200;
+        this.responseType = 'text';
+        this.responseText = '';
+        this.responseURL = '';
+      }}
+      addEventListener(evt, fn) {{
+        this.listeners[evt] = fn;
+      }}
+      open(method, url) {{
+        this.responseURL = url;
+      }}
+      send() {{}}
+      getResponseHeader(h) {{ return ''; }}
+    }}
+
+    const sandbox = {{
+      window: {{}},
+      document: {{
+        createElement: (tag) => mockElement(tag),
+        body: mockElement('body'),
+        documentElement: mockElement('documentElement'),
+        head: mockElement('head'),
+        addEventListener: () => {{}},
+        removeEventListener: () => {{}},
+        getElementById: (id) => elements[id] || mockElement(id),
+        querySelector: (sel) => (sel === 'video' ? mockVideo : null),
+        querySelectorAll: (sel) => (sel === 'video' ? [mockVideo] : []),
+        fullscreenElement: null,
+        webkitFullscreenElement: null,
+        title: 'Title | Netflix'
+      }},
+      location: {{
+        pathname: '/watch/81767635',
+        href: 'https://www.netflix.com/watch/81767635',
+        search: ''
+      }},
+      history: {{ pushState() {{}}, replaceState() {{}} }},
+      localStorage: {{
+        getItem: (k) => storage[k] ?? null,
+        setItem: (k, v) => {{ storage[k] = String(v); }},
+        removeItem: (k) => {{ delete storage[k]; }},
+        clear: () => {{ Object.keys(storage).forEach(k => delete storage[k]); }}
+      }},
+      fetch: mockFetch,
+      XMLHttpRequest: MockXHR,
+      TextEncoder,
+      TextDecoder,
+      crypto: require('crypto').webcrypto,
+      DOMParser: class {{
+        parseFromString() {{
+          return {{
+            getElementsByTagName: () => [],
+            getElementsByTagNameNS: () => []
+          }};
+        }}
+      }},
+      Reflect,
+      performance: {{ now: () => Date.now() }},
+      console: console,
+      setTimeout: setTimeout,
+      clearTimeout: clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {{}},
+      netflix: {{
+        appContext: {{
+          state: {{
+            playerApp: {{
+              getAPI: () => ({{
+                videoPlayer: {{
+                  getVideoPlayerBySessionId: () => ({{
+                    getMovieId: () => 81767635,
+                    getCurrentTime: () => 500,
+                    getTimedTextTrackList: () => []
+                  }}),
+                  getAllPlayerSessionIds: () => ['test-session']
+                }}
+              }})
+            }}
+          }}
+        }}
+      }}
+    }};
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    vm.createContext(sandbox);
+    vm.runInContext(scriptCode, sandbox);
+
+    const t = sandbox.window.__cueTestContext;
+    assert.ok(t, '__cueTestContext must be exposed');
+    assert.strictEqual(t.VERSION, '0.3.9');
+
+    // 1. Check Auto-Pause setting defaults and persistence
+    assert.strictEqual(t.getAutoPauseUntilReady(), true, 'getAutoPauseUntilReady must default to true');
+    t.setAutoPauseUntilReady(false);
+    assert.strictEqual(t.getAutoPauseUntilReady(), false);
+    assert.strictEqual(storage['cue_auto_pause_until_ready'], 'false');
+    t.setAutoPauseUntilReady(true);
+    assert.strictEqual(t.getAutoPauseUntilReady(), true);
+
+    // 2. Check Work Mode and Direct provider defaults
+    assert.strictEqual(t.getWorkMode(), 'hub', 'getWorkMode must default to hub');
+    t.setWorkMode('direct');
+    assert.strictEqual(t.getWorkMode(), 'direct');
+    assert.strictEqual(storage['cue_work_mode'], 'direct');
+    t.setWorkMode('hub');
+    assert.strictEqual(t.getWorkMode(), 'hub');
+
+    assert.strictEqual(t.getDirectProvider(), 'deepseek');
+    assert.strictEqual(t.getDirectBaseUrl(), 'https://api.deepseek.com/v1');
+    assert.strictEqual(t.getDirectModel(), 'deepseek-chat');
+
+    t.setDirectProvider('openai');
+    assert.strictEqual(t.getDirectBaseUrl(), 'https://api.openai.com/v1');
+    assert.strictEqual(t.getDirectModel(), 'gpt-4o-mini');
+
+    t.setDirectProvider('deepseek');
+    t.setDirectApiKey('sk-test-direct-key');
+    assert.strictEqual(t.getDirectApiKey(), 'sk-test-direct-key');
+
+    // 3. Test directApiTranslateBatch
+    const sampleBatch = [
+      {{ id: 'c_0', text: 'Hello' }},
+      {{ id: 'c_1', text: 'Good morning' }},
+      {{ id: 'c_2', text: 'Good evening' }},
+      {{ id: 'c_3', text: 'Goodbye' }},
+      {{ id: 'c_4', text: 'See you' }}
+    ];
+    const transResult = await t.directApiTranslateBatch(sampleBatch, 'zh-Hans', 'sk-test-key', 'https://api.deepseek.com/v1', 'deepseek-chat');
+    assert.strictEqual(transResult.length, 5);
+    assert.strictEqual(transResult[0].id, 'c_0');
+    assert.strictEqual(transResult[0].text, '你好');
+    assert.strictEqual(transResult[3].text, '再见');
+
+    // 4. Test Auto-Pause buffer triggering and dismissal
+    assert.strictEqual(t.isAutoPauseBufferActive(), false);
+    t.triggerAutoPauseBuffer();
+    assert.strictEqual(t.isAutoPauseBufferActive(), true, 'triggerAutoPauseBuffer must set buffer active');
+    t.dismissAutoPauseBuffer('ready');
+    assert.strictEqual(t.isAutoPauseBufferActive(), false, 'dismissAutoPauseBuffer must reset buffer state');
+
+    // 5. Test URL-driven speculative cache preload on /watch/81767635
+    const seedVersions = [{{
+      versionId: 'test_seed_ver',
+      videoId: '81767635',
+      targetLanguage: 'zh-Hans',
+      model: 'gemini-3.8-flash-low',
+      displayModel: 'Gemini 3.8 Flash',
+      cues: [
+        {{ id: 'sub_1', start: '00:00:01.000', end: '00:00:03.000', text: '开场对白第一句' }}
+      ]
+    }}];
+    storage['cue_lib_81767635'] = JSON.stringify(seedVersions);
+
+    const libResult = await t.fetchEpisodeLibrary('81767635', 1, true);
+    assert.strictEqual(libResult.length, 1, 'fetchEpisodeLibrary in speculative mode must hit local storage');
+    assert.strictEqual(t.getCues().length, 1, 'Speculative hit must immediately populate cues in memory');
+    assert.strictEqual(t.getCues()[0].text, '开场对白第一句');
+
+    console.log('NODE_STAGE15_ALL_SCENARIOS_PASSED');
+    }})().catch(e => {{ console.error(e); process.exit(1); }});
+    """
+
+    res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node stage 15 test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "NODE_STAGE15_ALL_SCENARIOS_PASSED" in res.stdout, f"Expected completion token in output: {res.stdout}"
+    print("  [PASS] Node.js headless direct translation, speculative cache & auto-pause buffer verified")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -2752,8 +3123,9 @@ def main():
         test_stage8_episode_switching_and_isolation()
         test_stage11_auto_translation_and_style_migration()
         test_stage14_settings_persistence()
+        test_stage15_micro_batch_speculative_cache_and_direct_mode()
         print("\n==========================================")
-        print("🎉 ALL 21 TESTS PASSED SUCCESSFULLY! (21/21)")
+        print("🎉 ALL 22 TESTS PASSED SUCCESSFULLY! (22/22)")
         print("==========================================")
         return 0
     except Exception as e:
