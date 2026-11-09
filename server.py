@@ -210,11 +210,69 @@ def init_db():
             display_model TEXT,
             cue_count INTEGER DEFAULT 0,
             cues_json TEXT NOT NULL,
+            series_title TEXT,
+            episode_title TEXT,
+            season_number INTEGER,
+            episode_number INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(video_id, target_lang, model_key)
         );
         """)
+
+        # Ensure Stage 17 metadata columns in episode_library
+        cur.execute("PRAGMA table_info(episode_library);")
+        existing_cols = {col[1] for col in cur.fetchall()}
+        for col_name, col_type in [
+            ("series_title", "TEXT"),
+            ("episode_title", "TEXT"),
+            ("season_number", "INTEGER"),
+            ("episode_number", "INTEGER"),
+        ]:
+            if col_name not in existing_cols:
+                cur.execute(f"ALTER TABLE episode_library ADD COLUMN {col_name} {col_type};")
+
+        # Backfill historical episode_library metadata
+        cur.execute("""
+            SELECT version_id, video_id, series_title, episode_title, season_number, episode_number
+            FROM episode_library
+            WHERE series_title IS NULL OR series_title = '' OR series_title LIKE '未分类单集%';
+        """)
+        need_backfill = cur.fetchall()
+        for row in need_backfill:
+            vid = str(row["video_id"] or "").strip()
+            v_id = row["version_id"]
+            stitle = None
+            etitle = None
+            snum = None
+            enum = None
+            if vid.isdigit() and 81649812 <= int(vid) <= 81649818:
+                stitle = "我家的故事"
+                ep_idx = int(vid) - 81649812 + 1
+                etitle = f"第 {ep_idx} 集"
+                snum = 1
+                enum = ep_idx
+            elif vid == "81767635":
+                stitle = "哥斯拉 -1.0"
+                etitle = "正片"
+                snum = 1
+                enum = 1
+            elif vid.startswith("test") or "_vid_" in vid:
+                stitle = "测试与开发样本"
+                etitle = vid
+                snum = None
+                enum = None
+            else:
+                stitle = f"未分类单集 (ID: {vid})"
+                etitle = "正片"
+                snum = 1
+                enum = 1
+
+            cur.execute("""
+                UPDATE episode_library
+                SET series_title = ?, episode_title = ?, season_number = ?, episode_number = ?
+                WHERE version_id = ?;
+            """, (stitle, etitle, snum, enum, v_id))
 
         # Clean existing rows in cue_item_cache
         cur.execute("SELECT text_hash, source_lang, target_lang, model, translated_text FROM cue_item_cache WHERE translated_text LIKE '%\n%' OR translated_text LIKE '%\r%' OR translated_text LIKE '%\\n%' OR translated_text LIKE '%\\r%';")
@@ -331,12 +389,14 @@ def init_db():
                             INSERT OR REPLACE INTO episode_library (
                                 version_id, video_id, source_fingerprint, source_lang, target_lang,
                                 model_key, provider, model_base, effort, display_model,
-                                cue_count, cues_json, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                                cue_count, cues_json, series_title, episode_title, season_number, episode_number,
+                                created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                         """, (
                             f"ver_{secrets.token_hex(8)}", "81767635", compute_cues_sha256(all_raw_cues),
                             "ja", "zh-Hans", "gemini-3.8-flash-low", "agy", "gemini-3.8-flash", "low",
-                            "agy/gemini-3.8-flash(low)", len(assembled), json.dumps(assembled, ensure_ascii=False)
+                            "agy/gemini-3.8-flash(low)", len(assembled), json.dumps(assembled, ensure_ascii=False),
+                            "哥斯拉 -1.0", "正片", 1, 1
                         ))
 
         conn.commit()
@@ -1271,7 +1331,8 @@ def translate_cues_with_alignment(cues, source_lang: str, target_lang: str, mode
     return final_translations
 
 
-def save_episode_version(video_id, source_fingerprint, source_lang, target_lang, model_spec, raw_cues, translations):
+def save_episode_version(video_id, source_fingerprint, source_lang, target_lang, model_spec, raw_cues, translations,
+                         series_title=None, episode_title=None, season_number=None, episode_number=None):
     """
     Saves or overwrites an episode translation version in episode_library.
     Enforces maximum 3 versions per video_id, auto-pruning older versions.
@@ -1280,6 +1341,38 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
         video_id = str(source_fingerprint)[:16] if source_fingerprint else "unknown"
     else:
         video_id = str(video_id).strip()
+
+    if not series_title:
+        vid_str = str(video_id).strip()
+        if vid_str.isdigit() and 81649812 <= int(vid_str) <= 81649818:
+            series_title = "我家的故事"
+            ep_idx = int(vid_str) - 81649812 + 1
+            if not episode_title:
+                episode_title = f"第 {ep_idx} 集"
+            if season_number is None:
+                season_number = 1
+            if episode_number is None:
+                episode_number = ep_idx
+        elif vid_str == "81767635":
+            series_title = "哥斯拉 -1.0"
+            if not episode_title:
+                episode_title = "正片"
+            if season_number is None:
+                season_number = 1
+            if episode_number is None:
+                episode_number = 1
+        elif vid_str.startswith("test") or "_vid_" in vid_str:
+            series_title = "测试与开发样本"
+            if not episode_title:
+                episode_title = vid_str
+        else:
+            series_title = f"未分类单集 (ID: {vid_str})"
+            if not episode_title:
+                episode_title = "正片"
+            if season_number is None:
+                season_number = 1
+            if episode_number is None:
+                episode_number = 1
 
     spec = model_spec if isinstance(model_spec, ModelSpec) else resolve_model_spec(model_spec)
     display_model = f"{spec.provider}/{spec.model_base}({spec.effort})"
@@ -1316,8 +1409,9 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
             INSERT INTO episode_library (
                 version_id, video_id, source_fingerprint, source_lang, target_lang,
                 model_key, provider, model_base, effort, display_model,
-                cue_count, cues_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                cue_count, cues_json, series_title, episode_title, season_number, episode_number,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             ON CONFLICT(video_id, target_lang, model_key) DO UPDATE SET
                 source_fingerprint = excluded.source_fingerprint,
                 source_lang = excluded.source_lang,
@@ -1327,11 +1421,15 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
                 display_model = excluded.display_model,
                 cue_count = excluded.cue_count,
                 cues_json = excluded.cues_json,
+                series_title = COALESCE(excluded.series_title, episode_library.series_title),
+                episode_title = COALESCE(excluded.episode_title, episode_library.episode_title),
+                season_number = COALESCE(excluded.season_number, episode_library.season_number),
+                episode_number = COALESCE(excluded.episode_number, episode_library.episode_number),
                 updated_at = CURRENT_TIMESTAMP;
         """, (
             version_id, video_id, source_fingerprint or "", source_lang or "ja", target_lang,
             model_key, spec.provider, spec.model_base, spec.effort, display_model,
-            cue_count, cues_json
+            cue_count, cues_json, series_title, episode_title, season_number, episode_number
         ))
 
         # Enforce maximum 3 versions per video_id
@@ -1361,8 +1459,23 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
 
 
 class Job:
-    def __init__(self, job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False):
+    def __init__(self, job_id, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False,
+                 series_title=None, episode_title=None, season_number=None, episode_number=None):
         self.id = job_id
+        self.video_id = video_id
+        self.source_fingerprint = source_fingerprint
+        self.source_lang = source_lang
+        self.target_lang = target_lang
+        self.model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
+        self.model = self.model_spec.cache_model_key
+        self.batch_size = max(5, int(batch_size))
+        self.concurrency = max(1, min(5, int(concurrency)))
+        self.cues = cues or []
+        self.overwrite = overwrite
+        self.series_title = series_title
+        self.episode_title = episode_title
+        self.season_number = season_number
+        self.episode_number = episode_number
         self.video_id = video_id
         self.source_fingerprint = source_fingerprint
         self.source_lang = source_lang
@@ -1604,7 +1717,8 @@ class JobManager:
             conn.close()
         return None
 
-    def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False):
+    def create_job(self, video_id, source_fingerprint, source_lang, target_lang, model, batch_size, concurrency, cues, overwrite=False,
+                   series_title=None, episode_title=None, season_number=None, episode_number=None):
         model_spec = model if isinstance(model, ModelSpec) else resolve_model_spec(model)
         # 1. Deduplication check
         if not overwrite:
@@ -1614,7 +1728,8 @@ class JobManager:
                 return existing
 
         job_id = f"job_{secrets.token_hex(8)}"
-        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model_spec, batch_size, concurrency, cues, overwrite=overwrite)
+        job = Job(job_id, video_id, source_fingerprint, source_lang, target_lang, model_spec, batch_size, concurrency, cues, overwrite=overwrite,
+                  series_title=series_title, episode_title=episode_title, season_number=season_number, episode_number=episode_number)
 
         # 2. Check batch cache
         all_cached = False
@@ -1667,7 +1782,11 @@ class JobManager:
                 target_lang=job.target_lang,
                 model_spec=job.model_spec,
                 raw_cues=job.cues,
-                translations=job.all_translations
+                translations=job.all_translations,
+                series_title=job.series_title,
+                episode_title=job.episode_title,
+                season_number=job.season_number,
+                episode_number=job.episode_number
             )
             return job
 
@@ -1797,7 +1916,11 @@ class JobManager:
                 target_lang=job.target_lang,
                 model_spec=job.model_spec,
                 raw_cues=job.cues,
-                translations=job.all_translations
+                translations=job.all_translations,
+                series_title=job.series_title,
+                episode_title=job.episode_title,
+                season_number=job.season_number,
+                episode_number=job.episode_number
             )
             logger.info(f"Job {job.id} completed successfully in {job.elapsed_ms / 1000:.1f}s")
         finally:
@@ -1929,7 +2052,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 cur.execute("""
                     SELECT version_id, video_id, source_fingerprint, source_lang, target_lang,
                            model_key, provider, model_base, effort, display_model,
-                           cue_count, cues_json, created_at, updated_at
+                           cue_count, cues_json, series_title, episode_title, season_number, episode_number,
+                           created_at, updated_at
                     FROM episode_library
                     WHERE video_id = ?
                     ORDER BY updated_at DESC, rowid DESC
@@ -1950,6 +2074,10 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                         "effort": r["effort"] or "",
                         "displayModel": r["display_model"] or r["model_key"],
                         "cueCount": r["cue_count"],
+                        "seriesTitle": r["series_title"] or "",
+                        "episodeTitle": r["episode_title"] or "",
+                        "seasonNumber": r["season_number"],
+                        "episodeNumber": r["episode_number"],
                         "createdAt": str(r["created_at"]),
                         "updatedAt": str(r["updated_at"])
                     }
@@ -1980,7 +2108,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 cur.execute("""
                     SELECT version_id, video_id, source_fingerprint, source_lang, target_lang,
                            model_key, provider, model_base, effort, display_model,
-                           cue_count, cues_json, created_at, updated_at
+                           cue_count, cues_json, series_title, episode_title, season_number, episode_number,
+                           created_at, updated_at
                     FROM episode_library
                     WHERE version_id = ?;
                 """, (version_id,))
@@ -2005,6 +2134,10 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                     "effort": r["effort"] or "",
                     "displayModel": r["display_model"] or r["model_key"],
                     "cueCount": r["cue_count"],
+                    "seriesTitle": r["series_title"] or "",
+                    "episodeTitle": r["episode_title"] or "",
+                    "seasonNumber": r["season_number"],
+                    "episodeNumber": r["episode_number"],
                     "cues": cues,
                     "createdAt": str(r["created_at"]),
                     "updatedAt": str(r["updated_at"])
@@ -2110,6 +2243,22 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 source_fingerprint = compute_cues_sha256(cues)
 
             overwrite = bool(req_body.get("overwrite", False))
+            series_title = req_body.get("seriesTitle") or req_body.get("series_title")
+            episode_title = req_body.get("episodeTitle") or req_body.get("episode_title")
+            raw_snum = req_body.get("seasonNumber") if req_body.get("seasonNumber") is not None else req_body.get("season_number")
+            raw_enum = req_body.get("episodeNumber") if req_body.get("episodeNumber") is not None else req_body.get("episode_number")
+            season_number = None
+            episode_number = None
+            if raw_snum is not None:
+                try:
+                    season_number = int(raw_snum)
+                except Exception:
+                    season_number = None
+            if raw_enum is not None:
+                try:
+                    episode_number = int(raw_enum)
+                except Exception:
+                    episode_number = None
 
             job = JOB_MANAGER.create_job(
                 video_id=video_id,
@@ -2120,7 +2269,11 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 batch_size=batch_size,
                 concurrency=concurrency,
                 cues=cues,
-                overwrite=overwrite
+                overwrite=overwrite,
+                series_title=series_title,
+                episode_title=episode_title,
+                season_number=season_number,
+                episode_number=episode_number
             )
 
             status_code = 200 if job.status == "completed" else 201

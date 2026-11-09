@@ -1611,8 +1611,8 @@ def test_stage11_auto_translation_and_style_migration():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.3.9", "@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
-    assert any(v in u_code for v in ("VERSION = '0.3.9'", "VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9", "@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.4.0, 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
+    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'", "VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.4.0, 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
@@ -2373,8 +2373,8 @@ def test_stage14_settings_persistence():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.3.9", "@version      0.3.8")), "Userscript @version must be 0.3.9 or 0.3.8"
-    assert any(v in u_code for v in ("VERSION = '0.3.9'", "VERSION = '0.3.8'")), "Userscript VERSION constant must be 0.3.9 or 0.3.8"
+    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9", "@version      0.3.8")), "Userscript @version must be 0.4.0, 0.3.9 or 0.3.8"
+    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'", "VERSION = '0.3.8'")), "Userscript VERSION constant must be 0.4.0, 0.3.9 or 0.3.8"
     assert "cue_font_scale" in u_code, "cue_font_scale localStorage key must exist"
     assert "function getFontScale" in u_code, "getFontScale function must exist"
     assert "function setFontScale" in u_code, "setFontScale function must exist"
@@ -2774,8 +2774,8 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
     with open(script_path, "r", encoding="utf-8") as f:
         u_code = f.read()
 
-    assert "@version      0.3.9" in u_code, "Userscript @version must be 0.3.9"
-    assert "VERSION = '0.3.9'" in u_code, "Userscript VERSION constant must be 0.3.9"
+    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9")), "Userscript @version must be 0.4.0 or 0.3.9"
+    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'")), "Userscript VERSION constant must be 0.4.0 or 0.3.9"
     assert "@author       datiewang" in u_code, "Userscript @author must be datiewang"
     assert "cue_auto_pause_until_ready" in u_code, "Userscript must contain cue_auto_pause_until_ready key"
     assert "function getAutoPauseUntilReady" in u_code, "Userscript must define getAutoPauseUntilReady"
@@ -3021,7 +3021,7 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
 
     const t = sandbox.window.__cueTestContext;
     assert.ok(t, '__cueTestContext must be exposed');
-    assert.strictEqual(t.VERSION, '0.3.9');
+    assert.ok(['0.3.9', '0.4.0'].indexOf(t.VERSION) !== -1, 'VERSION must be 0.3.9 or 0.4.0');
 
     // 1. Check Auto-Pause setting defaults and persistence
     assert.strictEqual(t.getAutoPauseUntilReady(), true, 'getAutoPauseUntilReady must default to true');
@@ -3100,6 +3100,215 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
     print("  [PASS] Node.js headless direct translation, speculative cache & auto-pause buffer verified")
 
 
+def test_stage17_show_metadata_and_library_resolution():
+    print("\n--- Test 23: Stage 17 - Show Metadata Resolution, Historical Backfill & API Fields ---")
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.cursor()
+        # 1. Verify schema columns exist
+        cur.execute("PRAGMA table_info(episode_library);")
+        col_names = {c[1] for c in cur.fetchall()}
+        for expected in ("series_title", "episode_title", "season_number", "episode_number"):
+            assert expected in col_names, f"Column {expected} missing in episode_library"
+
+        # 2. Verify historical backfill
+        cur.execute("SELECT video_id, series_title, episode_title, season_number, episode_number FROM episode_library WHERE video_id = '81649812';")
+        r = cur.fetchone()
+        assert r and r["series_title"] == "我家的故事" and r["episode_title"] == "第 1 集" and r["season_number"] == 1 and r["episode_number"] == 1
+        
+        cur.execute("SELECT video_id, series_title, episode_title, season_number, episode_number FROM episode_library WHERE video_id = '81767635';")
+        r = cur.fetchone()
+        assert r and r["series_title"] == "哥斯拉 -1.0" and r["episode_title"] == "正片" and r["season_number"] == 1 and r["episode_number"] == 1
+        print("  [PASS] Database schema migration and historical backfill (我家的故事, 哥斯拉 -1.0) verified")
+    finally:
+        conn.close()
+
+    # 3. Test job submission with metadata reporting
+    test_vid = f"test_meta_{int(time.time()*1000)}"
+    cues = [
+        {"id": "c1", "start": "00:00:01.000", "end": "00:00:02.000", "text": "テスト１"},
+        {"id": "c2", "start": "00:00:02.500", "end": "00:00:03.500", "text": "テスト２"}
+    ]
+    payload = {
+        "schema": "cue-job-request-v1",
+        "videoId": test_vid,
+        "sourceLanguage": "ja",
+        "targetLanguage": "zh-Hans",
+        "model": "gemini-3.8-flash-low",
+        "seriesTitle": "我的测试剧集",
+        "episodeTitle": "第 99 集",
+        "seasonNumber": 2,
+        "episodeNumber": 99,
+        "cues": cues
+    }
+    status, _, job_res = make_request("/cue-api/v1/jobs", method="POST", data=payload, headers={"X-Cue-Token": API_TOKEN})
+    assert status in (200, 201), f"Expected 200/201, got {status}: {job_res}"
+    job_id = job_res["jobId"]
+
+    # Poll until completed or timeout
+    st = time.time()
+    while time.time() - st < 15:
+        s, _, j = make_request(f"/cue-api/v1/jobs/{job_id}", headers={"X-Cue-Token": API_TOKEN})
+        if j.get("status") == "completed":
+            break
+        time.sleep(0.5)
+
+    # 4. Verify GET /v1/library?videoId=...
+    status, _, lib_resp = make_request(f"/v1/library?videoId={test_vid}", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"GET /v1/library failed: {status}"
+    assert lib_resp.get("count", 0) >= 1
+    v = lib_resp["versions"][0]
+    assert v.get("seriesTitle") == "我的测试剧集", f"Expected seriesTitle '我的测试剧集', got {v.get('seriesTitle')}"
+    assert v.get("episodeTitle") == "第 99 集", f"Expected episodeTitle '第 99 集', got {v.get('episodeTitle')}"
+    assert v.get("seasonNumber") == 2, f"Expected seasonNumber 2, got {v.get('seasonNumber')}"
+    assert v.get("episodeNumber") == 99, f"Expected episodeNumber 99, got {v.get('episodeNumber')}"
+    print("  [PASS] Job submission with show metadata and GET /v1/library metadata retrieval verified")
+
+    # 5. Verify Userscript getNetflixShowMetadata function in Node.js
+    node_script = """
+    const vm = require('vm');
+    const fs = require('fs');
+    const assert = require('assert');
+
+    const scriptCode = fs.readFileSync('/home/deck/cue-translation-api/userscript/Cue_Native_Translator_v0.2.user.js', 'utf8');
+
+    let docTitle = 'Netflix - 我家的故事 - 第 1 季 第 3 集';
+    let domElements = {
+      '.video-title h4': { textContent: '我家的故事' },
+      '.video-title span': { textContent: '第 1 季：第 3 集' }
+    };
+    const elements = {};
+    const mockElement = (id = '') => {
+      const el = {
+        id,
+        style: {},
+        classList: {
+          classes: new Set(),
+          add(c) { this.classes.add(c); },
+          remove(c) { this.classes.delete(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this.classes.has(c)) this.classes.delete(c); else this.classes.add(c);
+            } else if (force) {
+              this.classes.add(c);
+            } else {
+              this.classes.delete(c);
+            }
+          },
+          contains(c) { return this.classes.has(c); }
+        },
+        appendChild(child) { return child; },
+        setAttribute() {},
+        getAttribute() { return ''; },
+        removeAttribute() {},
+        querySelectorAll() { return []; },
+        querySelector() { return mockElement(); },
+        getElementById(childId) {
+          if (!elements[childId]) elements[childId] = mockElement(childId);
+          return elements[childId];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        textContent: '',
+        innerHTML: '',
+        value: '',
+        checked: false,
+        hidden: false,
+        dataset: {},
+        attachShadow() {
+          return {
+            getElementById(childId) {
+              if (!elements[childId]) elements[childId] = mockElement(childId);
+              return elements[childId];
+            },
+            querySelectorAll() { return []; },
+            querySelector() { return mockElement(); },
+            appendChild(child) { return child; },
+            activeElement: null
+          };
+        }
+      };
+      if (id) elements[id] = el;
+      return el;
+    };
+
+    const documentMock = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getElementById: () => null,
+      querySelector: (sel) => {
+        if (sel.includes('.video-title')) {
+          return {
+            querySelector: (inner) => {
+              if (inner.includes('h4')) return domElements['.video-title h4'];
+              if (inner.includes('span')) return domElements['.video-title span'];
+              return null;
+            },
+            textContent: '我家的故事 第 1 季：第 3 集'
+          };
+        }
+        return domElements[sel] || null;
+      },
+      querySelectorAll: () => [],
+      get title() { return docTitle; },
+      head: mockElement('head'),
+      body: mockElement('body'),
+      documentElement: mockElement('html'),
+      createElement: (tag) => mockElement(tag)
+    };
+
+    const sandbox = {
+      window: {},
+      document: documentMock,
+      location: { href: 'https://www.netflix.com/watch/81649814', pathname: '/watch/81649814', search: '', hash: '' },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      crypto: require('crypto').webcrypto,
+      performance: { now: () => Date.now() },
+      console: console,
+      setTimeout: setTimeout,
+      clearTimeout: clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      XMLHttpRequest: class {
+        open() {}
+        send() {}
+        addEventListener() {}
+      },
+      netflix: {
+        player: {
+          getMetadata: (vid) => ({
+            title: '我家的故事',
+            episodeTitle: '第 3 集',
+            seasonNumber: 1,
+            episodeNumber: 3
+          })
+        }
+      }
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    vm.createContext(sandbox);
+    vm.runInContext(scriptCode, sandbox);
+
+    const t = sandbox.window.__cueTestContext;
+    assert.ok(t, '__cueTestContext must be exported');
+    assert.strictEqual(typeof t.getNetflixShowMetadata, 'function', 'getNetflixShowMetadata must be a function');
+
+    const meta1 = t.getNetflixShowMetadata('81649814');
+    assert.strictEqual(meta1.seriesTitle, '我家的故事');
+    assert.strictEqual(meta1.episodeTitle, '第 3 集');
+    assert.strictEqual(meta1.seasonNumber, 1);
+    assert.strictEqual(meta1.episodeNumber, 3);
+    console.log('  [PASS] Node.js getNetflixShowMetadata evaluated successfully with player API and DOM');
+    """
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node getNetflixShowMetadata test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    print("  [PASS] Userscript getNetflixShowMetadata unit tests passed via Node.js")
+
+
 def main():
     try:
         test_cors_preflight()
@@ -3124,8 +3333,9 @@ def main():
         test_stage11_auto_translation_and_style_migration()
         test_stage14_settings_persistence()
         test_stage15_micro_batch_speculative_cache_and_direct_mode()
+        test_stage17_show_metadata_and_library_resolution()
         print("\n==========================================")
-        print("🎉 ALL 22 TESTS PASSED SUCCESSFULLY! (22/22)")
+        print("🎉 ALL 23 TESTS PASSED SUCCESSFULLY! (23/23)")
         print("==========================================")
         return 0
     except Exception as e:

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.3.9
+// @version      0.4.0
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -17,7 +17,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.3.9';
+  const VERSION = '0.4.0';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -639,6 +639,123 @@
       epTitle,
       displayTitle,
       displaySub
+    };
+  }
+
+  // Stage 17: Show & Episode Title Resolution (Netflix Player API -> DOM -> document.title)
+  function getNetflixShowMetadata(videoId) {
+    const curVid = videoId || activeVideoId;
+    let seriesTitle = '';
+    let episodeTitle = '';
+    let seasonNumber = null;
+    let episodeNumber = null;
+
+    // 1. 优先从 Netflix 播放器 API 提取
+    try {
+      if (typeof netflix !== 'undefined' && netflix?.player?.getMetadata) {
+        const meta = netflix.player.getMetadata(curVid);
+        if (meta) {
+          if (meta.title) seriesTitle = meta.title.trim();
+          if (meta.episodeTitle) episodeTitle = meta.episodeTitle.trim();
+          if (meta.seasonNumber != null) seasonNumber = parseInt(meta.seasonNumber, 10) || null;
+          if (meta.episodeNumber != null) episodeNumber = parseInt(meta.episodeNumber, 10) || null;
+        }
+      }
+    } catch (e) {}
+
+    if (!seriesTitle) {
+      try {
+        const vp = window.netflix?.appContext?.getPlayerApp?.()?.getState?.()?.videoPlayer;
+        if (vp) {
+          const sid = vp.getCurrentSessionId?.();
+          const sess = sid ? vp.getVideoPlayerBySessionId?.(sid) : null;
+          if (sess) {
+            const meta = sess.getMetadata?.();
+            if (meta) {
+              if (meta.title) seriesTitle = meta.title.trim();
+              if (meta.episodeTitle) episodeTitle = meta.episodeTitle.trim();
+              if (meta.seasonNumber != null) seasonNumber = parseInt(meta.seasonNumber, 10) || null;
+              if (meta.episodeNumber != null) episodeNumber = parseInt(meta.episodeNumber, 10) || null;
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 2. 回退从 DOM 控制栏提取：.video-title h4 或 [data-uia="video-title"]（提取剧名），.video-title span（提取季数/集数）
+    if (!seriesTitle || !episodeTitle) {
+      try {
+        const titleContainers = [
+          '[data-uia="video-title"]',
+          '.video-title',
+          '.watch-video--bottom-controls-container .video-title',
+          '.PlayerControlsNeo__layout .video-title',
+          '.ellipsize-text'
+        ];
+        for (const sel of titleContainers) {
+          const container = document.querySelector(sel);
+          if (container) {
+            const h4 = container.querySelector('h4, [data-uia*="title"]');
+            const span = container.querySelector('span, [data-uia*="episode"]');
+            if (!seriesTitle && h4 && h4.textContent.trim()) {
+              seriesTitle = h4.textContent.trim();
+            }
+            if (!episodeTitle && span && span.textContent.trim()) {
+              episodeTitle = span.textContent.trim();
+            }
+            if (seriesTitle && episodeTitle) break;
+            if (!seriesTitle && !episodeTitle) {
+              const text = container.textContent.trim();
+              if (text) {
+                seriesTitle = text;
+                break;
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 3. 回退从 document.title 正则清洗提取（如 Netflix - 我家的故事 - 第 1 季 第 1 集）
+    if (!seriesTitle && document.title) {
+      try {
+        let rawTitle = document.title
+          .replace(/\s*-\s*Netflix\s*$/i, '')
+          .replace(/\s*\|\s*Netflix\s*$/i, '')
+          .replace(/^Netflix\s*-\s*/i, '')
+          .trim();
+        if (rawTitle && rawTitle !== 'Netflix') {
+          const parts = rawTitle.split(/\s*[-–—|]\s*/);
+          if (parts.length >= 2) {
+            seriesTitle = parts[0].trim();
+            if (!episodeTitle) episodeTitle = parts.slice(1).join(' - ').trim();
+          } else if (parts.length === 1 && parts[0]) {
+            seriesTitle = parts[0].trim();
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 4. 解析季数与集数 (seasonNumber, episodeNumber)
+    const combinedStr = `${episodeTitle} ${seriesTitle} ${document.title || ''}`;
+    if (seasonNumber === null) {
+      const sMatch = combinedStr.match(/(?:第\s*(\d+)\s*季|S(\d+)|Season\s*(\d+))/i);
+      if (sMatch) {
+        seasonNumber = parseInt(sMatch[1] || sMatch[2] || sMatch[3], 10);
+      }
+    }
+    if (episodeNumber === null) {
+      const eMatch = combinedStr.match(/(?:第\s*(\d+)\s*集|E(\d+)|Episode\s*(\d+))/i);
+      if (eMatch) {
+        episodeNumber = parseInt(eMatch[1] || eMatch[2] || eMatch[3], 10);
+      }
+    }
+
+    return {
+      seriesTitle: seriesTitle || '',
+      episodeTitle: episodeTitle || '',
+      seasonNumber: seasonNumber || null,
+      episodeNumber: episodeNumber || null
     };
   }
 
@@ -2458,6 +2575,7 @@
           isWaitingFirstMicroBatch = true;
         }
 
+        const meta = getNetflixShowMetadata(curVid);
         const payload = {
           schema: 'cue-job-request-v1',
           videoId: curVid,
@@ -2470,6 +2588,10 @@
           overwrite: false, // Strictly false for auto translation
           batchSize: 80,
           concurrency: 3,
+          seriesTitle: meta.seriesTitle || undefined,
+          episodeTitle: meta.episodeTitle || undefined,
+          seasonNumber: meta.seasonNumber != null ? meta.seasonNumber : undefined,
+          episodeNumber: meta.episodeNumber != null ? meta.episodeNumber : undefined,
           cues: rawCues.map(({ id, startSec, endSec, text }) => ({
             id,
             start: formatTimeVtt(startSec),
@@ -2908,6 +3030,7 @@
 
     const matchingVer = findMatchingVersion(provider, model, effort, targetLang);
 
+    const meta = getNetflixShowMetadata(curVid);
     const payload = {
       schema: 'cue-job-request-v1',
       videoId: curVid,
@@ -2920,6 +3043,10 @@
       overwrite: Boolean(matchingVer),
       batchSize: 80,
       concurrency: 3,
+      seriesTitle: meta.seriesTitle || undefined,
+      episodeTitle: meta.episodeTitle || undefined,
+      seasonNumber: meta.seasonNumber != null ? meta.seasonNumber : undefined,
+      episodeNumber: meta.episodeNumber != null ? meta.episodeNumber : undefined,
       cues: rawCues.map(({ id, startSec, endSec, text }) => ({
         id,
         start: formatTimeVtt(startSec),
@@ -5302,6 +5429,7 @@
       cancelAiJob,
       captureSelected,
       extractEpisodeMeta,
+      getNetflixShowMetadata,
       save,
       restore,
       // Stage 11 additions
