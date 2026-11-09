@@ -1342,6 +1342,39 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
     else:
         video_id = str(video_id).strip()
 
+    # Normalize empty strings to None
+    if series_title is not None and not str(series_title).strip():
+        series_title = None
+    if episode_title is not None and not str(episode_title).strip():
+        episode_title = None
+
+    # If series_title or episode_title not supplied, check if existing record in DB already has them
+    if not series_title or not episode_title:
+        conn_pre = get_db_connection()
+        try:
+            cur_pre = conn_pre.cursor()
+            cur_pre.execute("""
+                SELECT series_title, episode_title, season_number, episode_number
+                FROM episode_library
+                WHERE video_id = ? AND series_title IS NOT NULL AND series_title != ''
+                ORDER BY updated_at DESC LIMIT 1;
+            """, (video_id,))
+            row_pre = cur_pre.fetchone()
+            if row_pre:
+                if not series_title and row_pre["series_title"]:
+                    series_title = row_pre["series_title"]
+                if not episode_title and row_pre["episode_title"]:
+                    episode_title = row_pre["episode_title"]
+                if season_number is None and row_pre["season_number"] is not None:
+                    season_number = row_pre["season_number"]
+                if episode_number is None and row_pre["episode_number"] is not None:
+                    episode_number = row_pre["episode_number"]
+        except Exception:
+            pass
+        finally:
+            conn_pre.close()
+
+    # If still not found, check known static historical mappings
     if not series_title:
         vid_str = str(video_id).strip()
         if vid_str.isdigit() and 81649812 <= int(vid_str) <= 81649818:
@@ -1366,13 +1399,9 @@ def save_episode_version(video_id, source_fingerprint, source_lang, target_lang,
             if not episode_title:
                 episode_title = vid_str
         else:
-            series_title = f"未分类单集 (ID: {vid_str})"
-            if not episode_title:
-                episode_title = "正片"
-            if season_number is None:
-                season_number = 1
-            if episode_number is None:
-                episode_number = 1
+            # Leave as None so that COALESCE(excluded.series_title, episode_library.series_title)
+            # preserves existing metadata on re-translation rather than overwriting with pseudo-title.
+            series_title = None
 
     spec = model_spec if isinstance(model_spec, ModelSpec) else resolve_model_spec(model_spec)
     display_model = f"{spec.provider}/{spec.model_base}({spec.effort})"

@@ -3165,6 +3165,35 @@ def test_stage17_show_metadata_and_library_resolution():
     assert v.get("episodeNumber") == 99, f"Expected episodeNumber 99, got {v.get('episodeNumber')}"
     print("  [PASS] Job submission with show metadata and GET /v1/library metadata retrieval verified")
 
+    # 4b. Verify COALESCE non-overwrite on re-translation without metadata
+    retrans_payload = {
+        "schema": "cue-job-request-v1",
+        "videoId": test_vid,
+        "sourceLanguage": "ja",
+        "targetLanguage": "zh-Hans",
+        "model": "gemini-3.8-flash-low",
+        "overwrite": True,
+        "cues": cues
+    }
+    status, _, retrans_res = make_request("/cue-api/v1/jobs", method="POST", data=retrans_payload, headers={"X-Cue-Token": API_TOKEN})
+    assert status in (200, 201), f"Expected 200/201, got {status}: {retrans_res}"
+    retrans_id = retrans_res["jobId"]
+    st = time.time()
+    while time.time() - st < 15:
+        s, _, j = make_request(f"/cue-api/v1/jobs/{retrans_id}", headers={"X-Cue-Token": API_TOKEN})
+        if j.get("status") == "completed":
+            break
+        time.sleep(0.5)
+
+    status, _, lib_resp2 = make_request(f"/v1/library?videoId={test_vid}", headers={"X-Cue-Token": API_TOKEN})
+    assert status == 200, f"GET /v1/library failed: {status}"
+    v2 = lib_resp2["versions"][0]
+    assert v2.get("seriesTitle") == "我的测试剧集", f"Expected preserved seriesTitle '我的测试剧集', got {v2.get('seriesTitle')}"
+    assert v2.get("episodeTitle") == "第 99 集", f"Expected preserved episodeTitle '第 99 集', got {v2.get('episodeTitle')}"
+    assert v2.get("seasonNumber") == 2, f"Expected preserved seasonNumber 2, got {v2.get('seasonNumber')}"
+    assert v2.get("episodeNumber") == 99, f"Expected preserved episodeNumber 99, got {v2.get('episodeNumber')}"
+    print("  [PASS] COALESCE non-overwrite on re-translation without metadata verified")
+
     # 5. Verify Userscript getNetflixShowMetadata function in Node.js
     node_script = """
     const vm = require('vm');
