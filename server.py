@@ -1817,6 +1817,11 @@ def is_allowed_origin(origin: str) -> bool:
         return True
     if re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin):
         return True
+    extra = os.environ.get("CUE_ALLOWED_ORIGINS", "")
+    if extra:
+        extra_origins = [o.strip() for o in extra.split(",") if o.strip()]
+        if origin in extra_origins:
+            return True
     return False
 
 

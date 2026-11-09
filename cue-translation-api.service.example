@@ -1,0 +1,17 @@
+[Unit]
+Description=Cue Dedicated AI Subtitle Translation API Service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/cue-translation-api
+ExecStart=/usr/bin/python3 %h/cue-translation-api/server.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

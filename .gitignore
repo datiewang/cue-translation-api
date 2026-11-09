@@ -1,5 +1,35 @@
+# Python
 __pycache__/
-*.pyc
-data/cue_cache.db*
-data/api_token.txt
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# SQLite and data caches
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.token
+*.key
+
+# Logs
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Downloads and artifacts
 downloads/
+node_modules/
