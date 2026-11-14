@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.4.1
+// @version      0.4.2
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -417,6 +417,8 @@
   };
 
   let availableProviders = DEFAULT_PROVIDERS;
+  // 远程列表加载成功前，内置列表可能缺少新模型：此时渲染不得把回退值写回 localStorage
+  let remoteModelsLoaded = false;
 
   let availableModels = [
     { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low · 极速省流)' },
@@ -440,6 +442,7 @@
         const data = await resp.json();
         if (data && Array.isArray(data.providers)) {
           availableProviders = data.providers;
+          remoteModelsLoaded = true;
         }
         if (data && Array.isArray(data.models)) {
           availableModels = data.models;
@@ -4480,11 +4483,17 @@
     const pObj = availableProviders.find((p) => p.id === pId) || availableProviders[0];
     const models = pObj ? (pObj.models || []) : [];
     let curModel = getSelectedModel();
+    let shown = models;
     if (!models.some((m) => m.id === curModel)) {
-      curModel = pObj?.default_model || (models[0]?.id || 'gemini-3.8-flash');
-      setSelectedModel(curModel);
+      if (remoteModelsLoaded) {
+        curModel = pObj?.default_model || (models[0]?.id || 'gemini-3.8-flash');
+        setSelectedModel(curModel);
+      } else if (curModel) {
+        // 列表尚未从服务端加载：保留已保存的选择，只在界面上临时列出
+        shown = models.concat([{ id: curModel, name: curModel }]);
+      }
     }
-    sel.innerHTML = models.map((m) =>
+    sel.innerHTML = shown.map((m) =>
       `<option value="${h(m.id)}" ${m.id === curModel ? 'selected' : ''}>${h(m.name || m.id)}</option>`
     ).join('');
     renderEffortOptions();
@@ -4497,12 +4506,17 @@
     const pObj = availableProviders.find((p) => p.id === pId) || availableProviders[0];
     const models = pObj ? (pObj.models || []) : [];
     const curModel = getSelectedModel();
-    const mObj = models.find((m) => m.id === curModel) || models[0];
-    const efforts = mObj ? (mObj.efforts || ['low', 'medium', 'high']) : ['low', 'medium', 'high'];
+    const known = models.find((m) => m.id === curModel);
+    const mObj = known || models[0];
+    let efforts = mObj ? (mObj.efforts || ['low', 'medium', 'high']) : ['low', 'medium', 'high'];
     let curEffort = getSelectedEffort();
     if (!efforts.includes(curEffort)) {
-      curEffort = mObj?.default_effort || efforts[0] || 'low';
-      setSelectedEffort(curEffort);
+      if (remoteModelsLoaded || !curEffort) {
+        curEffort = mObj?.default_effort || efforts[0] || 'low';
+        setSelectedEffort(curEffort);
+      } else if (curEffort) {
+        efforts = efforts.concat([curEffort]);
+      }
     }
     sel.innerHTML = efforts.map((eff) =>
       `<option value="${h(eff)}" ${eff === curEffort ? 'selected' : ''}>${h(EFFORT_LABELS[eff] || eff)}</option>`
