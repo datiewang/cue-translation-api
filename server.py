@@ -512,7 +512,7 @@ def resolve_model_spec(req_data) -> ModelSpec:
         model_base = raw_model or "gemini-3.8-flash"
         effort = raw_effort
         # Check if model_base has suffix -low / -medium / -high
-        m = re.match(r"^(.*?)-(low|medium|high)$", model_base, re.IGNORECASE)
+        m = re.match(r"^(.*?)-(low|medium|high|xhigh)$", model_base, re.IGNORECASE)
         if m:
             model_base = m.group(1)
             if not effort:
@@ -564,6 +564,67 @@ def resolve_model_spec(req_data) -> ModelSpec:
     return ModelSpec(provider=provider, model_base=model_base, effort=effort, cache_model_key=cache_model_key)
 
 
+AGY_MODELS_CACHE_TTL = 600
+_agy_models_cache = {"ts": 0.0, "path": None, "models": None}
+_agy_models_lock = threading.Lock()
+_AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh"]
+
+
+def parse_agy_models_output(text: str):
+    """把 `agy models` 的输出（每行 <id>\\t<显示名>）按 effort 后缀归并成模型列表。
+    没有 effort 后缀的条目（如 orchestrator）不列出。"""
+    groups = {}
+    for line in (text or "").splitlines():
+        if "\t" not in line:
+            continue
+        mid, _, disp = line.partition("\t")
+        mid, disp = mid.strip(), disp.strip()
+        m = re.match(r"^(.+)-(low|medium|high|xhigh)$", mid)
+        if not m:
+            continue
+        base, eff = m.group(1), m.group(2)
+        g = groups.setdefault(base, {"name": None, "efforts": set()})
+        g["efforts"].add(eff)
+        if not g["name"]:
+            g["name"] = re.sub(r"\s*\([^()]*\)\s*$", "", disp) or base
+    models = []
+    for base, g in groups.items():
+        efforts = [e for e in _AGY_EFFORT_ORDER if e in g["efforts"]]
+        models.append({
+            "id": base,
+            "name": g["name"],
+            "efforts": efforts,
+            "default_effort": "low" if "low" in efforts else efforts[0],
+            "description": "",
+        })
+    return models
+
+
+def fetch_agy_models(fallback):
+    """读取 agy 当前模型列表，缓存 10 分钟；失败或超时退回 fallback（写死列表）。"""
+    now = time.time()
+    with _agy_models_lock:
+        c = _agy_models_cache
+        if c["models"] is not None and c["path"] == AGY_PATH and now - c["ts"] < AGY_MODELS_CACHE_TTL:
+            return c["models"]
+        try:
+            r = subprocess.run([AGY_PATH, "models"], capture_output=True, text=True, timeout=15)
+            parsed = parse_agy_models_output(r.stdout) if r.returncode == 0 else []
+            if not parsed:
+                raise RuntimeError(f"agy models 无可用输出 (rc={r.returncode})")
+            desc = {m["id"]: m["description"] for m in fallback}
+            for m in parsed:
+                m["description"] = desc.get(m["id"]) or m["name"]
+            result = parsed
+        except Exception as e:
+            logger.warning(f"agy models 读取失败，使用写死列表: {e}")
+            result = fallback
+        # 失败结果也缓存（较短），避免 agy 异常时每次请求都重跑
+        c["models"], c["path"] = result, AGY_PATH
+        c["ts"] = now if result is not fallback else now - AGY_MODELS_CACHE_TTL + 60
+        return result
+
+
 def get_model_registry():
     agy_ok = os.path.exists(AGY_PATH) and os.access(AGY_PATH, os.X_OK)
     codex_ok = os.path.exists(CODEX_PATH) and os.access(CODEX_PATH, os.X_OK)
@@ -611,6 +672,9 @@ def get_model_registry():
             "description": "开源千亿级大模型，支持均衡推理"
         }
     ]
+
+    if agy_ok:
+        agy_models = fetch_agy_models(agy_models)
 
     # Provider 2: codex - OpenAI Codex (merge ~/.codex/models_cache.json with visibility == "list")
     codex_fallback_models = [
@@ -834,9 +898,9 @@ def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effo
     if m_effort not in valid_efforts:
         m_effort = "high" if m_effort == "ultra" else "low"
 
-    if any(m_base.endswith(f"-{e}") for e in ("low", "medium", "high")):
+    if any(m_base.endswith(f"-{e}") for e in ("low", "medium", "high", "xhigh")):
         agy_model = m_base
-        for e in ("low", "medium", "high"):
+        for e in ("low", "medium", "high", "xhigh"):
             if m_base.endswith(f"-{e}"):
                 m_effort = m_effort or e
                 break

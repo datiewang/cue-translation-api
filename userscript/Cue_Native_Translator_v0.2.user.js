@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.4.0
+// @version      0.4.1
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -170,7 +170,7 @@
         setSelectedModel(rawModel.replace(/^claude:/, ''));
         if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort('low');
       } else {
-        const m = rawModel.match(/^(.*)-(low|medium|high)$/);
+        const m = rawModel.match(/^(.*)-(low|medium|high|xhigh)$/);
         if (m) {
           setSelectedProvider('agy');
           setSelectedModel(m[1]);
@@ -182,8 +182,8 @@
         }
       }
     } else if (rawModel) {
-      const m = rawModel.match(/^(.*)-(low|medium|high)$/);
-      if (m && ['gemini-3.8-flash', 'gemini-4-argon', 'claude-sonnet-5-5', 'claude-opus-5-5'].includes(m[1])) {
+      const m = rawModel.match(/^(.*)-(low|medium|high|xhigh)$/);
+      if (m && getSelectedProvider() === 'agy') {
         setSelectedModel(m[1]);
         if (!localStorage.getItem('cue_selected_effort')) setSelectedEffort(m[2]);
       }
