@@ -16,6 +16,7 @@ Verifies:
 import os
 import sys
 import json
+import re
 import time
 import sqlite3
 import subprocess
@@ -29,11 +30,25 @@ TOKEN_PATH = os.path.join(BASE_DIR, "data", "api_token.txt")
 DB_PATH = os.path.join(BASE_DIR, "data", "cue_cache.db")
 SAMPLE_INPUT = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs", "cue-input-01.json")
 BASE_URL = "http://127.0.0.1:18092"
+# The current published release; replace this value when releasing, never append old versions.
+USERSCRIPT_RELEASE_VERSION = "0.4.2"
 
 with open(TOKEN_PATH, "r", encoding="utf-8") as f:
     API_TOKEN = f.read().strip()
 
 print(f"=== Testing Cue Translation API with Token: {API_TOKEN[:6]}... ===")
+
+
+def assert_userscript_release(u_code):
+    metadata = re.search(r"^// ==UserScript==\s*$(.*?)^// ==/UserScript==\s*$", u_code, re.M | re.S)
+    assert metadata, "Userscript metadata block missing"
+    versions = re.findall(r"^//\s*@version\s+(\S+)\s*$", metadata.group(1), re.M)
+    assert versions == [USERSCRIPT_RELEASE_VERSION], (
+        f"Userscript @version must match published release {USERSCRIPT_RELEASE_VERSION}, got {versions}"
+    )
+    constants = re.findall(r"^\s*const VERSION\s*=\s*['\"]([^'\"]+)['\"];\s*$", u_code, re.M)
+    assert constants == versions, f"Userscript VERSION must match @version, got {constants}"
+    return versions[0]
 
 
 def make_request(path, method="GET", data=None, headers=None):
@@ -1610,9 +1625,27 @@ def test_stage11_auto_translation_and_style_migration():
     with open(script_path, "r", encoding="utf-8") as f:
         u_code = f.read()
 
+    # Reject mismatched, missing, duplicated and obsolete release declarations.
+    assert_userscript_release(u_code)
+    metadata_line = f"// @version      {USERSCRIPT_RELEASE_VERSION}"
+    version_constant = f"const VERSION = '{USERSCRIPT_RELEASE_VERSION}';"
+    for invalid_code in (
+        u_code.replace(version_constant, "const VERSION = '0.0.0';"),
+        u_code.replace(metadata_line, "// @version      0.0.0"),
+        u_code.replace(metadata_line, metadata_line + "\n" + metadata_line),
+        u_code.replace(metadata_line, ""),
+        u_code.replace(version_constant, ""),
+        u_code.replace(USERSCRIPT_RELEASE_VERSION, "0.0.0"),
+    ):
+        try:
+            assert_userscript_release(invalid_code)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Invalid userscript release was accepted")
+    print("  [PASS] Release consistency rejects six invalid metadata/VERSION cases")
+
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9", "@version      0.3.8", "@version      0.3.7", "@version      0.3.6", "@version      0.3.5")), "Userscript @version must be 0.4.0, 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
-    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'", "VERSION = '0.3.8'", "VERSION = '0.3.7'", "VERSION = '0.3.6'", "VERSION = '0.3.5'")), "Userscript VERSION constant must be 0.4.0, 0.3.9, 0.3.8, 0.3.7, 0.3.6 or 0.3.5"
     assert 'id="chk-auto-translate"' in u_code, "Userscript must contain #chk-auto-translate checkbox"
     assert 'id="auto-translate-badge"' in u_code, "Userscript must contain #auto-translate-badge badge"
     assert "cue_auto_translate" in u_code, "Userscript must persist cue_auto_translate in localStorage"
@@ -1640,7 +1673,7 @@ def test_stage11_auto_translation_and_style_migration():
 
     node_chk = subprocess.run(["node", "--check", script_path], capture_output=True, text=True)
     assert node_chk.returncode == 0, f"node --check failed: {node_chk.stderr}"
-    print("  [PASS] Static checks: v0.3.5, timing offset inside style page, auto-translate switch & helpers verified")
+    print("  [PASS] Static checks: current release, timing offset inside style page, auto-translate switch & helpers verified")
 
     # 2. Node.js real production userscript behavior simulation
     node_test_code = f"""
@@ -2356,10 +2389,9 @@ def test_stage11_auto_translation_and_style_migration():
 
     res = subprocess.run(["node", "-e", node_test_code], capture_output=True, text=True)
     assert res.returncode == 0, f"Node stage 11 test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    assert (
-        "NODE_STAGE11_ALL_SCENARIOS_PASSED" in res.stdout
-        or "PM_LOCAL_RACE_POST_COUNT=" in res.stdout
-    ), f"Expected scenario completion token in output: {res.stdout}"
+    assert "NODE_STAGE11_ALL_SCENARIOS_PASSED" in res.stdout, (
+        f"Expected scenario completion token in output: {res.stdout}"
+    )
     print("  [PASS] Auto translation decision logic, cache priority, track selection & style migration 100% verified")
 
 
@@ -2373,8 +2405,7 @@ def test_stage14_settings_persistence():
         u_code = f.read()
 
     # 1. Static code structure checks
-    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9", "@version      0.3.8")), "Userscript @version must be 0.4.0, 0.3.9 or 0.3.8"
-    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'", "VERSION = '0.3.8'")), "Userscript VERSION constant must be 0.4.0, 0.3.9 or 0.3.8"
+    assert_userscript_release(u_code)
     assert "cue_font_scale" in u_code, "cue_font_scale localStorage key must exist"
     assert "function getFontScale" in u_code, "getFontScale function must exist"
     assert "function setFontScale" in u_code, "setFontScale function must exist"
@@ -2774,8 +2805,7 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
     with open(script_path, "r", encoding="utf-8") as f:
         u_code = f.read()
 
-    assert any(v in u_code for v in ("@version      0.4.0", "@version      0.3.9")), "Userscript @version must be 0.4.0 or 0.3.9"
-    assert any(v in u_code for v in ("VERSION = '0.4.0'", "VERSION = '0.3.9'")), "Userscript VERSION constant must be 0.4.0 or 0.3.9"
+    release_version = assert_userscript_release(u_code)
     assert "@author       datiewang" in u_code, "Userscript @author must be datiewang"
     assert "cue_auto_pause_until_ready" in u_code, "Userscript must contain cue_auto_pause_until_ready key"
     assert "function getAutoPauseUntilReady" in u_code, "Userscript must define getAutoPauseUntilReady"
@@ -2796,7 +2826,7 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
     assert "direct-base-url" in u_code, "Userscript must contain #direct-base-url input"
     assert "direct-model" in u_code, "Userscript must contain #direct-model input"
     assert "response_format" in u_code and ("json_object" in u_code), "Direct mode must require structured JSON output"
-    print("  [PASS] Userscript v0.3.9 static structure, dual-track UI and function signatures verified")
+    print("  [PASS] Userscript current release static structure, dual-track UI and function signatures verified")
 
     # 3. Downloads mirror verification
     if os.path.exists(downloads_path):
@@ -3021,7 +3051,7 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
 
     const t = sandbox.window.__cueTestContext;
     assert.ok(t, '__cueTestContext must be exposed');
-    assert.ok(['0.3.9', '0.4.0'].indexOf(t.VERSION) !== -1, 'VERSION must be 0.3.9 or 0.4.0');
+    assert.strictEqual(t.VERSION, {json.dumps(release_version)}, 'Runtime VERSION must match the published release');
 
     // 1. Check Auto-Pause setting defaults and persistence
     assert.strictEqual(t.getAutoPauseUntilReady(), true, 'getAutoPauseUntilReady must default to true');
