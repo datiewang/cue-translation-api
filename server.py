@@ -50,6 +50,10 @@ MAX_IN_MEMORY_JOBS = 50
 
 AGY_PATH = os.path.expanduser("~/.local/bin/agy")
 CODEX_PATH = os.path.expanduser("~/.local/bin/codex")
+# 本地 llama.cpp（OpenAI 兼容接口）。可用环境变量覆盖；服务端未开 API Key 时不用设置 KEY。
+LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "http://datiewang.tailfb6ec.ts.net:8080/v1").rstrip("/")
+LOCAL_LLM_API_KEY = os.environ.get("LOCAL_LLM_API_KEY", "")
+LOCAL_LLM_MODEL = os.environ.get("LOCAL_LLM_MODEL", "qwen4")
 CLAUDE_PATH = os.path.expanduser("~/.local/bin/claude")
 
 if not os.path.exists(AGY_PATH):
@@ -492,6 +496,9 @@ def resolve_model_spec(req_data) -> ModelSpec:
             raw_model = parts[1] if len(parts) > 1 else "gpt-6.1-sol"
             if not raw_effort and len(parts) > 2:
                 raw_effort = parts[2]
+        elif raw_model.startswith("local:"):
+            provider = "local"
+            raw_model = raw_model.split(":")[1] if len(raw_model.split(":")) > 1 and raw_model.split(":")[1] else LOCAL_LLM_MODEL
         elif raw_model.startswith("claude:"):
             provider = "claude"
             parts = raw_model.split(":")
@@ -554,6 +561,11 @@ def resolve_model_spec(req_data) -> ModelSpec:
         if not effort:
             effort = "low"
         cache_model_key = f"claude:{model_base}:{effort}"
+
+    elif provider == "local":
+        model_base = raw_model or LOCAL_LLM_MODEL
+        effort = "off"
+        cache_model_key = f"local:{model_base}:{effort}"
 
     else:
         provider = "agy"
@@ -625,6 +637,17 @@ def fetch_agy_models(fallback):
         return result
 
 
+def _local_llm_status():
+    """快速探测本地 llama.cpp 是否在线（1 秒超时，避免拖慢 /v1/models）。"""
+    import urllib.request
+    try:
+        base = LOCAL_LLM_URL[:-3] if LOCAL_LLM_URL.endswith("/v1") else LOCAL_LLM_URL
+        with urllib.request.urlopen(base + "/health", timeout=1) as r:
+            return "ok" if r.status == 200 else "unavailable"
+    except Exception:
+        return "unavailable"
+
+
 def get_model_registry():
     agy_ok = os.path.exists(AGY_PATH) and os.access(AGY_PATH, os.X_OK)
     codex_ok = os.path.exists(CODEX_PATH) and os.access(CODEX_PATH, os.X_OK)
@@ -633,6 +656,7 @@ def get_model_registry():
     agy_status = "ok" if agy_ok else "not_installed"
     codex_status = "ok" if codex_ok else "not_installed"
     claude_status = "ok" if claude_ok else "not_installed"
+    local_status = _local_llm_status()
 
     # Provider 1: agy - Antigravity (Google AI)
     agy_models = [
@@ -810,6 +834,21 @@ def get_model_registry():
             "status": claude_status,
             "default_model": "claude-sonnet-5",
             "models": claude_models
+        },
+        {
+            "id": "local",
+            "name": "本地模型 (llama.cpp)",
+            "status": local_status,
+            "default_model": LOCAL_LLM_MODEL,
+            "models": [
+                {
+                    "id": LOCAL_LLM_MODEL,
+                    "name": "本地 Qwen4-35B-A3B",
+                    "efforts": ["off"],
+                    "default_effort": "off",
+                    "description": "宿主机本地模型，不占云端额度；单批约 30 秒，批次串行，适合不赶时间的整集翻译"
+                }
+            ]
         }
     ]
 
@@ -1069,6 +1108,59 @@ def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort:
                     pass
 
 
+def call_local_translation(prompt: str, model_base: str = None, effort: str = "off", timeout: int = 900, proc_tracker: ProcTracker = None, model: str = None):
+    """调用本机 llama.cpp 的 /chat/completions。关闭思考；用 json_schema 约束输出，保证返回合法 JSON。
+    本地服务只有一个槽，并发批次会在服务端排队，所以超时给得比较长。"""
+    import urllib.request
+    m_base = model or model_base or LOCAL_LLM_MODEL
+    schema = {
+        "type": "object",
+        "properties": {
+            "translations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "text": {"type": "string"}},
+                    "required": ["id", "text"],
+                    "additionalProperties": False
+                }
+            }
+        },
+        "required": ["translations"],
+        "additionalProperties": False
+    }
+    body = json.dumps({
+        "model": m_base,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+        "max_tokens": 8000,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "translations", "strict": True, "schema": schema}},
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if LOCAL_LLM_API_KEY:
+        headers["Authorization"] = "Bearer " + LOCAL_LLM_API_KEY
+    req = urllib.request.Request(LOCAL_LLM_URL + "/chat/completions", data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except TimeoutError as e:
+        raise TimeoutError(f"local llm translation timed out after {timeout}s") from e
+    except Exception as e:
+        raise RuntimeError(f"local llm request failed: {e}") from e
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        m = re.search(r"\{.*\}", content, re.S)
+        if not m:
+            raise ValueError(f"Unexpected local llm output: {content[:300]}")
+        parsed = json.loads(m.group(0))
+    if isinstance(parsed, dict) and "translations" in parsed:
+        return parsed["translations"]
+    raise ValueError(f"Unexpected local llm output format: {content[:300]}")
+
+
 def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", effort: str = "low", timeout: int = 240, proc_tracker: ProcTracker = None, model: str = None):
     m_base = model or model_base
     m_effort = effort or "low"
@@ -1213,6 +1305,8 @@ def execute_translation_engine(prompt: str, model, proc_tracker: ProcTracker = N
         return call_codex_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
     elif spec.provider == "claude":
         return call_claude_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
+    elif spec.provider == "local":
+        return call_local_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
     else:
         return call_agy_translation(prompt, model_base=spec.model_base, effort=spec.effort, proc_tracker=proc_tracker)
 
