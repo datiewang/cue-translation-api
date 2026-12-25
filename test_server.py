@@ -31,7 +31,7 @@ DB_PATH = os.path.join(BASE_DIR, "data", "cue_cache.db")
 SAMPLE_INPUT = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs", "cue-input-01.json")
 BASE_URL = "http://127.0.0.1:18092"
 # The current published release; replace this value when releasing, never append old versions.
-USERSCRIPT_RELEASE_VERSION = "0.5.0"
+USERSCRIPT_RELEASE_VERSION = "0.5.1"
 
 with open(TOKEN_PATH, "r", encoding="utf-8") as f:
     API_TOKEN = f.read().strip()
@@ -1102,34 +1102,34 @@ def test_stage7_codex_schema_and_style_menu():
     function getSubStyle() {
       const val = localStorage.getItem('cue_sub_style');
       if (val === 'gold' || val === 'pill' || val === 'silver') return val;
-      return 'silver';
+      return 'gold';
     }
     function setSubStyle(val) {
-      const s = (val === 'gold' || val === 'pill') ? val : 'silver';
+      const s = (val === 'silver' || val === 'pill' || val === 'gold') ? val : 'gold';
       localStorage.setItem('cue_sub_style', s);
     }
 
-    // Default is silver
-    if (getSubStyle() !== 'silver') process.exit(1);
+    // Default is gold
+    if (getSubStyle() !== 'gold') process.exit(1);
 
-    // Switch to gold
-    setSubStyle('gold');
-    if (getSubStyle() !== 'gold') process.exit(2);
+    // Switch to silver
+    setSubStyle('silver');
+    if (getSubStyle() !== 'silver') process.exit(2);
 
     // Switch to pill
     setSubStyle('pill');
     if (getSubStyle() !== 'pill') process.exit(3);
 
-    // Fallback to silver on invalid
+    // Fallback to gold on invalid
     setSubStyle('unknown');
-    if (getSubStyle() !== 'silver') process.exit(4);
+    if (getSubStyle() !== 'gold') process.exit(4);
 
     // Check renderKey with style
     const mainText = '早上好';
     const subText = 'Good morning';
     const subStyle = getSubStyle();
     const renderKey = `${mainText}\n__SUB__\n${subText}__STYLE__${subStyle}`;
-    if (!renderKey.includes('__STYLE__silver')) process.exit(5);
+    if (!renderKey.includes('__STYLE__gold')) process.exit(5);
     """
     p_node = subprocess.run(["node", "-e", node_eval], capture_output=True, text=True)
     assert p_node.returncode == 0, f"Node Stage 7 unit test failed: {p_node.stderr}"
@@ -2654,7 +2654,7 @@ def test_stage14_settings_persistence():
     t.setCustomFontName('SimSun');
     t.setFontWeightChoice('300');
     t.setBottomOffsetPercent(15);
-    t.setSubStyle('gold');
+    t.setSubStyle('silver');
     t.setFilterSdh(false);
     t.setBilingualMode(false);
     storage['nf-subtitles-v3:native-style'] = JSON.stringify({{ fontPx: 40 }});
@@ -2666,7 +2666,7 @@ def test_stage14_settings_persistence():
     assert.strictEqual(t.getCustomFontName(), '', 'restoreDefaultStyle must clear custom font name');
     assert.strictEqual(t.getFontWeightChoice(), '600', 'restoreDefaultStyle must reset fontWeight to 600');
     assert.strictEqual(t.getBottomOffsetPercent(), 0, 'restoreDefaultStyle must reset bottomOffsetPercent to 0');
-    assert.strictEqual(t.getSubStyle(), 'silver', 'restoreDefaultStyle must reset subStyle to silver');
+    assert.strictEqual(t.getSubStyle(), 'gold', 'restoreDefaultStyle must reset subStyle to gold');
     assert.strictEqual(t.getFilterSdh(), true, 'restoreDefaultStyle must reset filterSdh to true');
     assert.strictEqual(t.getBilingualMode(), true, 'restoreDefaultStyle must reset bilingualMode to true');
     assert.strictEqual(t.getNativeStyle(), null, 'restoreDefaultStyle must clear nativeStyle');

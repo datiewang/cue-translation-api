@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.5.0
+// @version      0.5.1
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -17,7 +17,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.5.0';
+  const VERSION = '0.5.1';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -298,10 +298,10 @@
   function getSubStyle() {
     const val = localStorage.getItem('cue_sub_style');
     if (val === 'gold' || val === 'pill' || val === 'silver') return val;
-    return 'silver';
+    return 'gold';
   }
   function setSubStyle(val) {
-    const s = (val === 'gold' || val === 'pill') ? val : 'silver';
+    const s = (val === 'silver' || val === 'pill' || val === 'gold') ? val : 'gold';
     localStorage.setItem('cue_sub_style', s);
   }
   function getFontScale() {
@@ -1280,10 +1280,10 @@
     setCustomFontName('');
     setFontWeightChoice('600');
     setBottomOffsetPercent(0);
-    setSubStyle('silver');
+    setSubStyle('gold');
     setFilterSdh(true);
     setBilingualMode(true);
-    statusMessage = '已恢复所有字幕样式为默认配置 (字号 100% · 经典银灰 · 默认字体)';
+    statusMessage = '已恢复所有字幕样式为默认配置 (字号 100% · 暖金撞色 · 默认字体)';
     save();
     refreshUI();
     applyCaptionStyle();
@@ -1916,6 +1916,82 @@
     } catch { return []; }
   }
 
+  function isAudioTrackAssistive(track) {
+    if (!track) return false;
+    if (track.isAudioDescription || track.isDescriptive) return true;
+    const tt = String(track.trackType || track.rawTrackType || '').toLowerCase();
+    if (tt === 'assistive' || tt.includes('assistive') || tt.includes('description') || tt.includes('commentary')) return true;
+    const lbl = String(track.displayName || track.label || '').toLowerCase();
+    return /(?:audio\s*description|口述影像|音频描述|解説放送|音声解説)/i.test(lbl);
+  }
+
+  function getAudioTracks() {
+    const player = getPlayer();
+    if (!player) return [];
+    try {
+      const list = player.getAudioTrackList?.();
+      if (!Array.isArray(list)) return [];
+      return list.filter((t) => t && typeof t === 'object');
+    } catch { return []; }
+  }
+
+  function getOriginalAudioLanguage() {
+    const tracks = getAudioTracks();
+    if (!tracks.length) return null;
+
+    const pickLang = (track) => {
+      if (!track) return null;
+      const rawLang = track.bcp47 || track.language || track.lang || '';
+      const norm = normalizeBcp47(rawLang);
+      if (norm) return norm;
+      const lbl = String(track.displayName || track.label || '');
+      if (isJapaneseLang('', lbl)) return 'ja';
+      if (isEnglishLang('', lbl)) return 'en';
+      return null;
+    };
+
+    const pickFirst = (candidates) => {
+      if (!candidates.length) return null;
+      const primary = candidates.find((t) => !isAudioTrackAssistive(t));
+      return pickLang(primary || candidates[0]);
+    };
+
+    // 1. Canonical Netflix Cadmium audio track flag: isNative === true
+    const nativeTracks = tracks.filter((t) => t.isNative === true);
+    const fromNative = pickFirst(nativeTracks);
+    if (fromNative) return fromNative;
+
+    // 2. Alternate manifest/wrapper flag: isOriginal === true or original === true
+    const explicitOrigTracks = tracks.filter((t) => t.isOriginal === true || t.original === true);
+    const fromExplicit = pickFirst(explicitOrigTracks);
+    if (fromExplicit) return fromExplicit;
+
+    // 3. Fallback: localized "[Original]" / "(原声)" / "（オリジナル）" suffix in displayName
+    const labelOrigTracks = tracks.filter((t) => {
+      if (t.isNative === false) return false;
+      const lbl = String(t.displayName || t.label || '');
+      return /(?:\[|\(|（)\s*(?:original|原声|原音|オリジナル)\s*(?:\]|\)|）)/i.test(lbl);
+    });
+    return pickFirst(labelOrigTracks);
+  }
+
+  function selectAutoSourceTrack(usableTracks, originalAudioLang = getOriginalAudioLanguage()) {
+    if (!Array.isArray(usableTracks) || !usableTracks.length) return null;
+
+    const jaTracks = usableTracks.filter((t) => isJapaneseLang(t.lang, t.label));
+    jaTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
+
+    const enTracks = usableTracks.filter((t) => isEnglishLang(t.lang, t.label));
+    enTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
+
+    if (originalAudioLang) {
+      if (isEnglishLang(originalAudioLang) && enTracks[0]) return enTracks[0];
+      if (isJapaneseLang(originalAudioLang) && jaTracks[0]) return jaTracks[0];
+    }
+
+    return jaTracks[0] || enTracks[0] || null;
+  }
+
   function findResolvedSubtitleUrl(trackId) {
     const root = window.netflix?.player?.MediaSession;
     if (!root || !trackId) return null;
@@ -2534,14 +2610,9 @@
           return;
         }
 
-        // Step 3: Source selection: JA first, then EN (prefer regular over SDH, exclude forced)
-        const jaTracks = usableTracks.filter((t) => isJapaneseLang(t.lang, t.label));
-        jaTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
-
-        const enTracks = usableTracks.filter((t) => isEnglishLang(t.lang, t.label));
-        enTracks.sort((a, b) => (isTrackSdh(a) ? 1 : 0) - (isTrackSdh(b) ? 1 : 0));
-
-        const chosenTrack = jaTracks[0] || enTracks[0];
+        // Step 3: Source selection: Original audio language (EN/JA) first, then JA > EN (prefer regular over SDH, exclude forced)
+        const originalAudioLang = getOriginalAudioLanguage();
+        const chosenTrack = selectAutoSourceTrack(usableTracks, originalAudioLang);
         if (!chosenTrack) {
           autoEvaluationState.status = 'no_source';
           autoEvaluationState.message = '无可用日/英字幕，保留手动操作';
@@ -4773,7 +4844,7 @@
             就绪 · 换集或播放时自动优先匹配中文缓存
           </div>
           <div id="auto-translate-target-label" style="font-size:9.5px;color:var(--cue-muted);margin-top:3px;">
-            目标语言：简体中文 (zh-Hans) · 优先级：有效缓存 > 日语 > 英语
+            目标语言：简体中文 (zh-Hans) · 优先级：有效缓存 > 原声语言 > 日语 > 英语
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.06);">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;font-size:10.5px;color:var(--cue-text);" title="开播时若为全新无缓存剧集，微暂停片头约1秒等待首批微批次就绪，防止漏听开场对白">
@@ -5000,13 +5071,13 @@
             <div id="wrap-sub-style">
               <div class="sub-label" style="margin-bottom:3px;">副字幕样式预设</div>
               <select id="sel-sub-style" style="display:none;">
-                <option value="silver">经典银灰 · 柔和电影感 (默认)</option>
-                <option value="gold">暖金撞色 · 经典黄白双语</option>
+                <option value="silver">经典银灰 · 柔和电影感</option>
+                <option value="gold" selected>暖金撞色 · 经典黄白双语 (默认)</option>
                 <option value="pill">磨砂胶囊 · 沉浸学习底衬</option>
               </select>
               <div class="segmented" id="sub-style-segmented">
-                <button class="sub-style-btn active" data-sub-style="silver">银灰 (经典)</button>
-                <button class="sub-style-btn" data-sub-style="gold">暖金 (撞色)</button>
+                <button class="sub-style-btn" data-sub-style="silver">银灰 (经典)</button>
+                <button class="sub-style-btn active" data-sub-style="gold">暖金 (撞色)</button>
                 <button class="sub-style-btn" data-sub-style="pill">胶囊 (底衬)</button>
               </div>
             </div>
@@ -6171,6 +6242,9 @@
       isTrackNone,
       isTrackForced,
       isTrackSdh,
+      getAudioTracks,
+      getOriginalAudioLanguage,
+      selectAutoSourceTrack,
       // Stage 14 additions
       getFontScale,
       setFontScale,

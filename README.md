@@ -3,7 +3,7 @@
 > 🍿 **Cue** 是一款专为 Netflix 打造的原生体验 AI 双语字幕与全集异步翻译系统。基于纯 Python 标准库轻量异步后端与单层 Shadow DOM 渲染，支持整集提交、首批快速出字、双语字幕预设、听力辅助 (SDH) 清洗、智能切集隔离与本地 SQLite 持久化缓存。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.5.0-brightgreen.svg)](userscript/Cue_Native_Translator_v0.2.user.js)
+[![Version](https://img.shields.io/badge/Version-v0.5.1-brightgreen.svg)](userscript/Cue_Native_Translator_v0.2.user.js)
 [![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](server.py)
 [![Platform](https://img.shields.io/badge/Platform-Netflix-red.svg)](https://www.netflix.com)
 
@@ -97,11 +97,11 @@ handle /cue-api/* {
 ## ✨ 核心特性
 
 - ⚡️ **整集一次性并发翻译**：油猴脚本一次性提交整集全量字幕，后端自动分批调度并发翻译；首批译文快速出字，支持在途进度估算与边看边流式上屏。
-- 🎬 **电影级双语字幕**：主译文 + 原文小字组合，内置三种副字幕预设（经典银灰 / 暖金撞色 / 磨砂胶囊）。
+- 🎬 **电影级双语字幕**：主译文 + 原文小字组合，内置三种副字幕预设（暖金撞色（默认）/ 经典银灰 / 磨砂胶囊）。
 - 🎨 **外观偏好全局持久化**：支持字号缩放（`50% ~ 200%`）、字体族、4 档字重（400~700）与字幕垂直位置调节。
 - 🧹 **听力辅助 (SDH) 清洗**：自动移除音效说明（如 `（プロペラの音）`、`[GUNSHOT]`）与说话人标签。
 - 💾 **SQLite 双重哈希持久化缓存**：采用 SQLite WAL 模式，支持整批哈希 + 单句哈希缓存，二次播放直接命中缓存。
-- 🎯 **切集生命周期隔离**：监听 Netflix 切集事件，已有中文时静默免翻，切集时自动取消旧任务。
+- 🎯 **切集生命周期隔离与智能选源**：监听 Netflix 切集事件，已有中文时静默免翻，切集时自动取消旧任务；自动翻译按「有效缓存 > 原声语言 > 日语 > 英语」优先级选择源字幕轨。
 - 📦 **纯 Python 标准库零依赖**：后端仅依赖 Python 3 标准库（`sqlite3`、`http.server`、`subprocess` 等）。
 - 🛡️ **本机接口安全防护**：校验 `Host`（防 DNS 重绑定）、`Origin` 白名单、`X-Requested-With: CueNativeTranslator`（或有效 Token）以及 `POST` 请求的 `Content-Type: application/json`；调用 CLI 时采用最小权限参数（Claude Code 禁用内置工具 `--tools ""`、Codex 使用只读沙箱 `-s read-only`、agy 使用 `--sandbox --disable-slash-commands`）。
 
@@ -135,7 +135,7 @@ handle /cue-api/* {
 ```text
 cue-translation-api/
 ├── userscript/
-│   └── Cue_Native_Translator_v0.2.user.js   # 油猴脚本前端源码 (v0.5.0)
+│   └── Cue_Native_Translator_v0.2.user.js   # 油猴脚本前端源码 (v0.5.1)
 ├── server.py                               # 核心后端服务 (纯 Python 标准库)
 ├── test_server.py                          # 自动化测试套件
 ├── tests/                                  # 专项回归测试
