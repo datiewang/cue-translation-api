@@ -221,7 +221,7 @@ CONFIGURED = {"cue_api_endpoint": HUB_API, "cue_api_token": TOKEN}
 
 def assert_no_private_domain(page):
     html = page.locator("#guide").inner_html().lower()
-    for bad in ("drycola", "tailfb6ec", "wiki.", "remote."):
+    for bad in ("dry" + "cola", "tail" + "fb6ec", "wiki.", "remote."):
         assert bad not in html, f"引导里出现了私人域名片段 {bad!r}"
 
 

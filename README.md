@@ -3,7 +3,7 @@
 > 🍿 **Cue** 是一款专为 Netflix 打造的原生体验 AI 双语字幕与全集异步翻译系统。基于纯 Python 标准库轻量异步后端与单层 Shadow DOM 渲染，支持整集提交、首批快速出字、双语字幕预设、听力辅助 (SDH) 清洗、智能切集隔离与本地 SQLite 持久化缓存。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-v0.4.3-brightgreen.svg)](userscript/Cue_Native_Translator_v0.2.user.js)
+[![Version](https://img.shields.io/badge/Version-v0.5.0-brightgreen.svg)](userscript/Cue_Native_Translator_v0.2.user.js)
 [![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](server.py)
 [![Platform](https://img.shields.io/badge/Platform-Netflix-red.svg)](https://www.netflix.com)
 
@@ -135,7 +135,7 @@ handle /cue-api/* {
 ```text
 cue-translation-api/
 ├── userscript/
-│   └── Cue_Native_Translator_v0.2.user.js   # 油猴脚本前端源码 (v0.4.3)
+│   └── Cue_Native_Translator_v0.2.user.js   # 油猴脚本前端源码 (v0.5.0)
 ├── server.py                               # 核心后端服务 (纯 Python 标准库)
 ├── test_server.py                          # 自动化测试套件
 ├── tests/                                  # 专项回归测试
