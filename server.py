@@ -12,7 +12,7 @@ Features:
 - Memory leak prevention: JobManager trims completed in-memory jobs, falls back to SQLite
 - Safe caching: Fallback original text is strictly prevented from poisoning cue_item_cache
 - Context-rich self-healing retry prompt for missing/empty IDs
-- Model registry (Gemini 3.8 Flash, Gemini 4 Argon, Claude Sonnet 5.5, GPT-6 Astra)
+- Model registry (Gemini Hydrogen, Claude Sonnet 5.5, GPT-6 Astra)
 - Synchronous single-batch translation endpoint (/v1/translate-batch)
 """
 
@@ -450,6 +450,12 @@ class ModelSpec(dict):
         self.cache_model_key = cache_model_key
 
 
+# 默认 agy 模型：优先用它；`agy models` 里没有时取第一个支持 low 的 Gemini
+PREFERRED_AGY_MODEL = "gemini-4-hydrogen"
+# 确认已下线的模型。实时列表读不到时只替换这些，避免把仍可用的模型换掉
+RETIRED_AGY_MODELS = {"gemini-3.8-flash"}
+
+
 def resolve_model_spec(req_data) -> ModelSpec:
     """
     Resolves and normalizes (provider, model_base, effort, cache_model_key).
@@ -473,7 +479,7 @@ def resolve_model_spec(req_data) -> ModelSpec:
     elif isinstance(req_data, str):
         raw_model = req_data
     elif req_data is None:
-        raw_model = "gemini-3.8-flash-low"
+        raw_model = f"{get_default_agy_model()}-low"
     else:
         raw_model = str(req_data)
 
@@ -488,7 +494,7 @@ def resolve_model_spec(req_data) -> ModelSpec:
     if not provider:
         if not raw_model:
             provider = "agy"
-            raw_model = "gemini-3.8-flash"
+            raw_model = get_default_agy_model()
             raw_effort = "low"
         elif raw_model.startswith("codex:"):
             provider = "codex"
@@ -516,7 +522,7 @@ def resolve_model_spec(req_data) -> ModelSpec:
 
     # Normalize per provider
     if provider == "agy":
-        model_base = raw_model or "gemini-3.8-flash"
+        model_base = raw_model or get_default_agy_model()
         effort = raw_effort
         # Check if model_base has suffix -low / -medium / -high
         m = re.match(r"^(.*?)-(low|medium|high|xhigh)$", model_base, re.IGNORECASE)
@@ -569,7 +575,7 @@ def resolve_model_spec(req_data) -> ModelSpec:
 
     else:
         provider = "agy"
-        model_base = raw_model or "gemini-3.8-flash"
+        model_base = raw_model or get_default_agy_model()
         effort = raw_effort or "low"
         cache_model_key = f"{model_base}-{effort}"
 
@@ -637,6 +643,82 @@ def fetch_agy_models(fallback):
         return result
 
 
+# `agy models` 读取失败时使用的写死列表
+AGY_FALLBACK_MODELS = [
+    {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini Hydrogen",
+        "efforts": ["low", "medium", "high", "xhigh"],
+        "default_effort": "low",
+        "description": "默认翻译模型"
+    },
+    {
+        "id": "claude-sonnet-5-5",
+        "name": "Claude Sonnet 5.5",
+        "efforts": ["low", "medium", "high"],
+        "default_effort": "low",
+        "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
+    },
+    {
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5",
+        "efforts": ["low", "medium", "high"],
+        "default_effort": "low",
+        "description": "通过 agy 调用 Claude Opus 5.5 深度推理"
+    }
+]
+
+
+def load_agy_models():
+    """返回 (agy 模型列表, 是否为实时读到的列表)。"""
+    if os.path.exists(AGY_PATH) and os.access(AGY_PATH, os.X_OK):
+        models = fetch_agy_models(AGY_FALLBACK_MODELS)
+        return models, models is not AGY_FALLBACK_MODELS
+    return AGY_FALLBACK_MODELS, False
+
+
+def pick_default_agy_model(models) -> str:
+    low = [m["id"] for m in models if "low" in m["efforts"]]
+    if PREFERRED_AGY_MODEL in low:
+        return PREFERRED_AGY_MODEL
+    gemini = [i for i in low if i.startswith("gemini")]
+    return (gemini or low or [PREFERRED_AGY_MODEL])[0]
+
+
+def get_default_agy_model() -> str:
+    return pick_default_agy_model(load_agy_models()[0])
+
+
+def substitute_retired_model(spec: ModelSpec) -> ModelSpec:
+    """新请求里带着已下线的 agy 模型时换成当前默认模型。
+    只用于新请求；历史任务记录和缓存键保持原样。"""
+    if spec.provider != "agy":
+        return spec
+    models, live = load_agy_models()
+    known = next((m for m in models if m["id"] == spec.model_base), None)
+    if known or (not live and spec.model_base not in RETIRED_AGY_MODELS):
+        return spec
+    base = pick_default_agy_model(models)
+    efforts = next((m["efforts"] for m in models if m["id"] == base), ["low"])
+    effort = spec.effort if spec.effort in efforts else "low"
+    logger.warning(f"模型 {spec.cache_model_key} 已下线，改用 {base}-{effort}")
+    return ModelSpec(provider="agy", model_base=base, effort=effort, cache_model_key=f"{base}-{effort}")
+
+
+_agy_refresh_thread = None
+
+
+def peek_default_agy_model():
+    """健康检查用：不等待 `agy models`。缓存过期时在后台刷新，本次返回上一次的结果（可能为 None）。"""
+    global _agy_refresh_thread
+    models = _agy_models_cache["models"]
+    fresh = models is not None and time.time() - _agy_models_cache["ts"] < AGY_MODELS_CACHE_TTL
+    if not fresh and not (_agy_refresh_thread and _agy_refresh_thread.is_alive()):
+        _agy_refresh_thread = threading.Thread(target=load_agy_models, daemon=True)
+        _agy_refresh_thread.start()
+    return pick_default_agy_model(models) if models is not None else None
+
+
 def _local_llm_status():
     """快速探测本地 llama.cpp 是否在线（1 秒超时，避免拖慢 /v1/models）。"""
     import urllib.request
@@ -659,46 +741,8 @@ def get_model_registry():
     local_status = _local_llm_status()
 
     # Provider 1: agy - Antigravity (Google AI)
-    agy_models = [
-        {
-            "id": "gemini-3.8-flash",
-            "name": "Gemini 3.8 Flash",
-            "efforts": ["low", "medium", "high"],
-            "default_effort": "low",
-            "description": "极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
-        },
-        {
-            "id": "gemini-4-argon",
-            "name": "Gemini 4 Argon",
-            "efforts": ["low", "medium", "high"],
-            "default_effort": "low",
-            "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
-        },
-        {
-            "id": "claude-sonnet-5-5",
-            "name": "Claude Sonnet 5.5",
-            "efforts": ["low", "medium", "high"],
-            "default_effort": "low",
-            "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
-        },
-        {
-            "id": "claude-opus-5-5",
-            "name": "Claude Opus 5.5",
-            "efforts": ["low", "medium", "high"],
-            "default_effort": "low",
-            "description": "通过 agy 调用 Claude Opus 5.5 深度推理"
-        },
-        {
-            "id": "gpt-oss-120b",
-            "name": "GPT-OSS 120B",
-            "efforts": ["medium"],
-            "default_effort": "medium",
-            "description": "开源千亿级大模型，支持均衡推理"
-        }
-    ]
-
-    if agy_ok:
-        agy_models = fetch_agy_models(agy_models)
+    agy_models, agy_live = load_agy_models()
+    default_agy = pick_default_agy_model(agy_models)
 
     # Provider 2: codex - OpenAI Codex (merge ~/.codex/models_cache.json with visibility == "list")
     codex_fallback_models = [
@@ -818,7 +862,9 @@ def get_model_registry():
             "id": "agy",
             "name": "Antigravity (Google AI)",
             "status": agy_status,
-            "default_model": "gemini-3.8-flash",
+            "default_model": default_agy,
+            # fallback 表示 `agy models` 没读到，列表可能不全
+            "models_source": "live" if agy_live else "fallback",
             "models": agy_models
         },
         {
@@ -852,69 +898,31 @@ def get_model_registry():
         }
     ]
 
-    legacy_models = [
-        {
-            "id": "gemini-3.8-flash-low",
-            "name": "Gemini 3.8 Flash (Low · 极速省流)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "默认推荐 · 极速响应，单批耗时最低，消耗 Google AI Pro 配额最少"
-        },
-        {
-            "id": "gemini-3.8-flash-medium",
-            "name": "Gemini 3.8 Flash (Medium · 均衡推荐)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "均衡速度与上下文连贯性"
-        },
-        {
-            "id": "gemini-3.8-flash-high",
-            "name": "Gemini 3.8 Flash (High · 深度推理)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "高质量上下文推理，适合复杂剧情台词"
-        },
-        {
-            "id": "gemini-4-argon-low",
-            "name": "Gemini 4 Argon (Low · 旗舰精翻)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "次世代旗舰大模型精翻，语言表达优雅信达雅"
-        },
-        {
-            "id": "gemini-4-argon-high",
-            "name": "Gemini 4 Argon (High · 旗舰至臻)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "旗舰至臻画质级台词翻译"
-        },
-        {
-            "id": "claude-sonnet-5-5-low",
-            "name": "Claude Sonnet 5.5 (Low)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "通过 agy 调用 Claude Sonnet 5.5，语言质感细腻"
-        },
-        {
-            "id": "claude-sonnet-5-5-high",
-            "name": "Claude Sonnet 5.5 (High)",
-            "engine": "agy",
-            "status": agy_status,
-            "description": "通过 agy 调用 Claude Sonnet 5.5 深度推理"
-        },
-        {
-            "id": "gpt-6-astra",
-            "name": "GPT-6 Astra (OpenAI Codex)",
-            "engine": "codex",
-            "status": codex_status,
-            "description": "通过 Codex CLI 调用，走独立 OpenAI 配额池"
-        }
-    ]
+    # 旧格式的扁平列表（旧版脚本用），同样来自当前 agy 列表
+    legacy_models = []
+    for m in sorted(agy_models, key=lambda x: x["id"] != default_agy):
+        wanted = ("low", "medium", "high") if m["id"] == default_agy else ("low", "high")
+        for eff in wanted:
+            if eff in m["efforts"]:
+                legacy_models.append({
+                    "id": f"{m['id']}-{eff}",
+                    "name": f"{m['name']} ({eff.capitalize()})",
+                    "engine": "agy",
+                    "status": agy_status,
+                    "description": m["description"]
+                })
+    legacy_models.append({
+        "id": "gpt-6-astra",
+        "name": "GPT-6 Astra (OpenAI Codex)",
+        "engine": "codex",
+        "status": codex_status,
+        "description": "通过 Codex CLI 调用，走独立 OpenAI 配额池"
+    })
 
     return {
-        "default": "gemini-3.8-flash-low",
+        "default": f"{default_agy}-low",
         "default_provider": "agy",
-        "default_model": "gemini-3.8-flash",
+        "default_model": default_agy,
         "default_effort": "low",
         "providers": providers,
         "models": legacy_models
@@ -922,8 +930,8 @@ def get_model_registry():
 
 
 
-def call_agy_translation(prompt: str, model_base: str = "gemini-3.8-flash", effort: str = None, timeout: int = 180, proc_tracker: ProcTracker = None, model: str = None):
-    target = model or model_base
+def call_agy_translation(prompt: str, model_base: str = None, effort: str = None, timeout: int = 180, proc_tracker: ProcTracker = None, model: str = None):
+    target = model or model_base or get_default_agy_model()
     if effort is None:
         spec = resolve_model_spec(target)
         m_base = spec.model_base
@@ -2216,7 +2224,8 @@ class CueRequestHandler(BaseHTTPRequestHandler):
                 "service": "cue-translation-api",
                 "version": "1.0.0",
                 "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "port": PORT
+                "port": PORT,
+                "default_model": (f"{peek}-low" if (peek := peek_default_agy_model()) else None)
             })
             return
 
@@ -2421,7 +2430,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
-            model_spec = resolve_model_spec(req_body)
+            model_spec = substitute_retired_model(resolve_model_spec(req_body))
             batch_size = int(req_body.get("batchSize", 80))
             concurrency = int(req_body.get("concurrency", 3))
             
@@ -2514,7 +2523,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             video_id = str(req_body.get("videoId", "unknown"))
             source_lang = str(req_body.get("sourceLanguage", "ja"))
             target_lang = str(req_body.get("targetLanguage", "zh-Hans"))
-            model_spec = resolve_model_spec(req_body)
+            model_spec = substitute_retired_model(resolve_model_spec(req_body))
             model = model_spec.cache_model_key
             batch_info = req_body.get("batch", {"index": 1, "total": 1})
             
@@ -2605,6 +2614,7 @@ def main():
     logger.info(f"Active Token: {ACTIVE_TOKEN[:6]}...{ACTIVE_TOKEN[-4:]}")
     logger.info(f"SQLite DB: {DB_PATH}")
     server = ThreadingHTTPServer((HOST, PORT), CueRequestHandler)
+    peek_default_agy_model()  # 启动时预读模型列表
     try:
         server.serve_forever()
     except KeyboardInterrupt:

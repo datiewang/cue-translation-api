@@ -31,7 +31,7 @@ DB_PATH = os.path.join(BASE_DIR, "data", "cue_cache.db")
 SAMPLE_INPUT = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs", "cue-input-01.json")
 BASE_URL = "http://127.0.0.1:18092"
 # The current published release; replace this value when releasing, never append old versions.
-USERSCRIPT_RELEASE_VERSION = "0.4.2"
+USERSCRIPT_RELEASE_VERSION = "0.4.3"
 
 with open(TOKEN_PATH, "r", encoding="utf-8") as f:
     API_TOKEN = f.read().strip()
@@ -158,13 +158,12 @@ def test_models_registry():
     assert "models" in body and isinstance(body["models"], list), "Missing models list"
     model_ids = [m["id"] for m in body["models"]]
     print(f"  Available models ({len(model_ids)}): {model_ids}")
-    assert "gemini-3.8-flash-low" in model_ids, "Missing gemini-3.8-flash-low"
-    assert "gemini-4-argon-low" in model_ids, "Missing gemini-4-argon-low"
+    assert "gemini-4-hydrogen-low" in model_ids, "Missing gemini-4-hydrogen-low"
     assert "claude-sonnet-5-5-low" in model_ids, "Missing claude-sonnet-5-5-low"
     assert "gpt-6-astra" in model_ids, "Missing gpt-6-astra"
     
-    flash_low = next(m for m in body["models"] if m["id"] == "gemini-3.8-flash-low")
-    assert flash_low["status"] == "ok", "Expected gemini-3.8-flash-low engine status ok"
+    default_low = next(m for m in body["models"] if m["id"] == body["default"])
+    assert default_low["status"] == "ok", "Expected default engine status ok"
 
     # Test providers 3-tier hierarchy (agy, codex, claude)
     assert "providers" in body and isinstance(body["providers"], list), "Missing providers hierarchy"
@@ -175,15 +174,11 @@ def test_models_registry():
 
     # Verify AGY models and efforts
     agy_models = {m["id"]: m for m in provider_map["agy"]["models"]}
-    assert "gemini-3.8-flash" in agy_models
-    assert "gemini-4-argon" in agy_models
+    assert body["default_model"] in agy_models
     assert "claude-sonnet-5-5" in agy_models
     assert "claude-opus-5-5" in agy_models
-    assert "gpt-oss-120b" in agy_models
-    assert set(agy_models["gemini-3.8-flash"]["efforts"]) == {"low", "medium", "high"}
-    assert agy_models["gemini-3.8-flash"]["default_effort"] == "low"
-    assert agy_models["gpt-oss-120b"]["efforts"] == ["medium"]
-    assert agy_models["gpt-oss-120b"]["default_effort"] == "medium"
+    assert "low" in agy_models[body["default_model"]]["efforts"]
+    assert agy_models[body["default_model"]]["default_effort"] == "low"
 
     # Verify Codex models and efforts
     codex_models = {m["id"]: m for m in provider_map["codex"]["models"]}
@@ -288,7 +283,7 @@ def test_3tier_job_creation_and_fields():
         "sourceLanguage": "ja",
         "targetLanguage": "zh-Hans",
         "provider": "agy",
-        "model": "gemini-3.8-flash",
+        "model": "gemini-4-hydrogen",
         "effort": "low",
         "batchSize": 180,
         "concurrency": 1,
@@ -302,9 +297,9 @@ def test_3tier_job_creation_and_fields():
     )
     assert status in (200, 201), f"Expected 200/201, got {status}: {body}"
     assert body.get("provider") == "agy"
-    assert body.get("modelBase") == "gemini-3.8-flash"
+    assert body.get("modelBase") == "gemini-4-hydrogen"
     assert body.get("effort") == "low"
-    assert body.get("model") == "gemini-3.8-flash-low"
+    assert body.get("model") == "gemini-4-hydrogen-low"
     print("  [PASS] 3-tier job created and verified with correct provider/model/effort normalization")
 
 
@@ -325,7 +320,7 @@ def test_full_job_async_flow_and_cache():
         "sourceFingerprint": unique_fingerprint,
         "sourceLanguage": "ja",
         "targetLanguage": "zh-Hans",
-        "model": "gemini-3.8-flash-low",
+        "model": "gemini-4-hydrogen-low",
         "batchSize": 180,
         "concurrency": 2,
         "cues": cues

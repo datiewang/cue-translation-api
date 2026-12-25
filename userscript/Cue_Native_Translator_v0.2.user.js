@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.4.2
+// @version      0.4.3
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -17,7 +17,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.4.2';
+  const VERSION = '0.4.3';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -145,7 +145,7 @@
     localStorage.setItem('cue_selected_provider', val);
   }
   function getSelectedModel() {
-    return localStorage.getItem('cue_selected_model') || 'gemini-3.8-flash';
+    return localStorage.getItem('cue_selected_model') || 'gemini-4-hydrogen';
   }
   function setSelectedModel(val) {
     localStorage.setItem('cue_selected_model', val);
@@ -372,13 +372,11 @@
     {
       id: 'agy',
       name: 'Antigravity (Google AI)',
-      default_model: 'gemini-3.8-flash',
+      default_model: 'gemini-4-hydrogen',
       models: [
-        { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
-        { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+        { id: 'gemini-4-hydrogen', name: 'Gemini Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'], default_effort: 'low' },
         { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
-        { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' },
-        { id: 'gpt-oss-120b', name: 'GPT-OSS 120B', efforts: ['medium'], default_effort: 'medium' }
+        { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'], default_effort: 'low' }
       ]
     },
     {
@@ -421,15 +419,43 @@
   let remoteModelsLoaded = false;
 
   let availableModels = [
-    { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low · 极速省流)' },
-    { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash (Medium · 均衡推荐)' },
-    { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High · 深度推理)' },
-    { id: 'gemini-4-argon-low', name: 'Gemini 4 Argon (Low · 旗舰精翻)' },
-    { id: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High · 旗舰至臻)' },
+    { id: 'gemini-4-hydrogen-low', name: 'Gemini Hydrogen (Low)' },
+    { id: 'gemini-4-hydrogen-medium', name: 'Gemini Hydrogen (Medium)' },
+    { id: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)' },
     { id: 'claude-sonnet-5-5-low', name: 'Claude Sonnet 5.5 (Low)' },
     { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
     { id: 'gpt-6-astra', name: 'GPT-6 Astra (OpenAI Codex)' }
   ];
+
+  // 已确认下线的模型。服务端没读到 agy 实时列表时，只替换这些
+  const RETIRED_AGY_MODELS = ['gemini-3.8-flash'];
+
+  // 远程列表里没有这个模型时，能否据此认定它已经不可用
+  function canReplaceModel(pObj, model) {
+    return remoteModelsLoaded && (pObj?.models_source !== 'fallback' || RETIRED_AGY_MODELS.includes(model));
+  }
+
+  // 模型被自动替换后的提示；保存下来，直到用户关掉面板或自己改选模型
+  function getModelNotice() {
+    return localStorage.getItem('cue_model_notice') || '';
+  }
+  function clearModelNotice() {
+    localStorage.removeItem('cue_model_notice');
+  }
+
+  function replaceRetiredModel() {
+    if (getSelectedProvider() !== 'agy') return;
+    const pObj = availableProviders.find((p) => p.id === 'agy');
+    const saved = localStorage.getItem('cue_selected_model');
+    if (!pObj || !pObj.default_model || !saved) return;
+    if ((pObj.models || []).some((m) => m.id === saved) || !canReplaceModel(pObj, saved)) return;
+    const next = (pObj.models || []).find((m) => m.id === pObj.default_model);
+    setSelectedModel(pObj.default_model);
+    if (next?.efforts && !next.efforts.includes(getSelectedEffort())) {
+      setSelectedEffort(next.default_effort || next.efforts[0]);
+    }
+    localStorage.setItem('cue_model_notice', `模型 ${saved} 已下线，已自动换成 ${next?.name || pObj.default_model} (${getSelectedEffort()})。`);
+  }
 
   async function fetchRemoteModels() {
     try {
@@ -447,7 +473,9 @@
         if (data && Array.isArray(data.models)) {
           availableModels = data.models;
         }
+        replaceRetiredModel();
         renderProviderOptions();
+        refreshUI();
       }
     } catch (e) {
       console.warn('[Cue] Could not fetch remote models:', e);
@@ -4161,7 +4189,7 @@
             <summary class="cue-details-summary">
               ${icon('sparkles', 13)}
               <span>AI 模型与语言参数</span>
-              <span id="summary-model-badge" class="cue-pill-badge" style="margin-left:auto;">Gemini 3.8 Flash</span>
+              <span id="summary-model-badge" class="cue-pill-badge" style="margin-left:auto;">Gemini Hydrogen</span>
             </summary>
             <div class="cue-details-body">
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px;">
@@ -4485,11 +4513,11 @@
     let curModel = getSelectedModel();
     let shown = models;
     if (!models.some((m) => m.id === curModel)) {
-      if (remoteModelsLoaded) {
-        curModel = pObj?.default_model || (models[0]?.id || 'gemini-3.8-flash');
+      if (canReplaceModel(pObj, curModel)) {
+        curModel = pObj?.default_model || (models[0]?.id || 'gemini-4-hydrogen');
         setSelectedModel(curModel);
       } else if (curModel) {
-        // 列表尚未从服务端加载：保留已保存的选择，只在界面上临时列出
+        // 列表尚未从服务端加载，或服务端只给了不完整的写死列表：保留已保存的选择，只在界面上临时列出
         shown = models.concat([{ id: curModel, name: curModel }]);
       }
     }
@@ -4511,7 +4539,7 @@
     let efforts = mObj ? (mObj.efforts || ['low', 'medium', 'high']) : ['low', 'medium', 'high'];
     let curEffort = getSelectedEffort();
     if (!efforts.includes(curEffort)) {
-      if (remoteModelsLoaded || !curEffort) {
+      if ((known ? remoteModelsLoaded : canReplaceModel(pObj, curModel)) || !curEffort) {
         curEffort = mObj?.default_effort || efforts[0] || 'low';
         setSelectedEffort(curEffort);
       } else if (curEffort) {
@@ -4878,6 +4906,7 @@
     $('status').textContent = [
       cues.length ? `已加载 ${cues.length} 条字幕 (${activeMode === 'ai' ? 'AI 翻译' : '本地文件'})` : '尚未载入字幕',
       nativeStyle ? '外观：Netflix 原生样式采样' : '外观：默认样式',
+      getModelNotice(),
       statusMessage
     ].filter(Boolean).join('\n');
   }
@@ -4935,6 +4964,7 @@
 
   // ===== Panel Toggle & Close =====
   function closePanel() {
+    clearModelNotice();
     opened = false;
     panel.hidden = true;
     $('toggle').classList.remove('active');
@@ -4949,6 +4979,8 @@
       restorePanelPosition();
       void fetchRemoteModels();
       void fetchEpisodeLibrary(getKey());
+    } else {
+      clearModelNotice();
     }
   };
 
@@ -5165,6 +5197,7 @@
   }
   if ($('ai-model')) {
     $('ai-model').onchange = (e) => {
+      clearModelNotice();
       setSelectedModel(e.target.value);
       renderEffortOptions();
       refreshUI();
