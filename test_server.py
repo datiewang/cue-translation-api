@@ -31,7 +31,7 @@ DB_PATH = os.path.join(BASE_DIR, "data", "cue_cache.db")
 SAMPLE_INPUT = os.path.join(BASE_DIR, "downloads", "unzipped", "inputs", "cue-input-01.json")
 BASE_URL = "http://127.0.0.1:18092"
 # The current published release; replace this value when releasing, never append old versions.
-USERSCRIPT_RELEASE_VERSION = "0.4.3"
+USERSCRIPT_RELEASE_VERSION = "0.5.0"
 
 with open(TOKEN_PATH, "r", encoding="utf-8") as f:
     API_TOKEN = f.read().strip()

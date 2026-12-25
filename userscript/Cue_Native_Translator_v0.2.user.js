@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cue Native Translator
 // @namespace    https://www.netflix.com/
-// @version      0.4.3
+// @version      0.5.0
 // @description  Cue - Unified subtitle overlay for Netflix: Local file import (.srt/.vtt) or AI full-episode async batch translation (mutually exclusive), single Shadow DOM #caption text layer, timing offset, font scaling, font family & weight controls, native style sampling, 2.8s auto-hide, draggable panel.
 // @author       datiewang
 // @match        https://www.netflix.com/*
@@ -17,7 +17,7 @@
   if (window.__cueUnifiedScriptLoaded) return;
   window.__cueUnifiedScriptLoaded = true;
 
-  const VERSION = '0.4.3';
+  const VERSION = '0.5.0';
   const ID = 'nf-subtitles-v3';
   const PREFIX = 'nf-subtitles-v3:';
   const STYLE_KEY = PREFIX + 'native-style';
@@ -201,6 +201,16 @@
   }
   function setAutoTranslate(val) {
     localStorage.setItem('cue_auto_translate', val ? 'true' : 'false');
+  }
+  // 总开关与首次引导。总开关和“自动翻译”互不改写
+  function isCueEnabled() {
+    return localStorage.getItem('cue_enabled') !== 'false';
+  }
+  function isOnboarded() {
+    return localStorage.getItem('cue_onboarded') === 'true';
+  }
+  function markOnboarded() {
+    localStorage.setItem('cue_onboarded', 'true');
   }
   function getAutoPauseUntilReady() {
     const raw = localStorage.getItem('cue_auto_pause_until_ready');
@@ -1371,14 +1381,15 @@
     if (!caption) return;
 
     // Auto-Pause Buffer Until Ready Check
-    if (getAutoTranslate() && getAutoPauseUntilReady() && isWaitingFirstMicroBatch && !autoPauseBufferActive) {
+    // 引导打开期间不暂停视频
+    if (isCueEnabled() && guideStep === 0 && getAutoTranslate() && getAutoPauseUntilReady() && isWaitingFirstMicroBatch && !autoPauseBufferActive) {
       if (video && video.currentTime < 1.0 && !video.paused) {
         triggerAutoPauseBuffer();
       }
     }
 
     const ident = detectVideoIdentity();
-    if (!video || !cues.length || ident.status === 'conflict' || (!isCurrentVideoConfirmed() && !ident.urlVid)) {
+    if (!isCueEnabled() || !video || !cues.length || ident.status === 'conflict' || (!isCurrentVideoConfirmed() && !ident.urlVid)) {
       if (lastText !== '') {
         caption.textContent = '';
         lastText = '';
@@ -1464,6 +1475,7 @@
     const panel = shadow.getElementById('panel');
     if (!toggle || !panel) return;
 
+    const chip = shadow.getElementById('guide-chip');
     const video = getVideo();
     const onWatchPage = /^\/watch\/\d+/.test(location.pathname);
     const isJobRunning = activeJobId && currentJobStatus && currentJobStatus.percent < 100;
@@ -1471,6 +1483,7 @@
     if (!onWatchPage || !video || video.paused || isJobRunning) {
       toggle.classList.remove('cue-hidden');
       panel.classList.remove('cue-hidden');
+      chip?.classList.remove('cue-hidden');
       return;
     }
 
@@ -1480,6 +1493,7 @@
 
     toggle.classList.toggle('cue-hidden', !show);
     panel.classList.toggle('cue-hidden', !show);
+    chip?.classList.toggle('cue-hidden', !show);
 
     if (!show && opened) {
       opened = false;
@@ -2344,7 +2358,7 @@
     if (curVid !== activeVideoId) return false;
     if (curEpoch !== playbackEpoch) return false;
     if (!isCurrentVideoConfirmed() || !activeVideoId) return false;
-    if (!getAutoTranslate()) return false;
+    if (!isCueEnabled() || !getAutoTranslate()) return false;
     if (activeMode === 'local') return false;
     if (autoPausedForCurrentSession) return false;
     return true;
@@ -2422,7 +2436,7 @@
   let currentEvaluationPromise = null;
 
   async function evaluateAutoTranslation(force = false) {
-    if (!getAutoTranslate()) return;
+    if (!isCueEnabled() || !getAutoTranslate()) return;
     if (activeMode === 'local') return;
     if (autoPausedForCurrentSession && !force) return;
     if (!isCurrentVideoConfirmed() || !activeVideoId) return;
@@ -2458,7 +2472,8 @@
         }
 
         // If remote failed and no local mirror versions exist, do not treat as "no cache"
-        if (lastLibraryFetchError && (!versions || versions.length === 0)) {
+        // 直连模式不依赖私有服务的版本库，读不到时照常翻译
+        if (lastLibraryFetchError && (!versions || versions.length === 0) && getWorkMode() !== 'direct') {
           autoEvaluationState.status = 'failed';
           autoEvaluationState.message = `版本库连接异常（${lastLibraryFetchError.message || '网络或Token错误'}），已暂停自动翻译`;
           statusMessage = autoEvaluationState.message;
@@ -2751,6 +2766,238 @@
       }
     }
     refreshUI();
+  }
+
+  // ===== Master Switch =====
+  // 被总开关打断的自动任务所属剧集；重新打开时需要接着做完
+  let autoInterruptedVideoId = '';
+
+  function setCueEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (next === isCueEnabled()) return;
+    localStorage.setItem('cue_enabled', next ? 'true' : 'false');
+    lastText = null;
+    if (!next) {
+      const autoRunning = isAutoCreatedJob && Boolean(activeJobId || isDirectTranslating);
+      invalidateAutoEvaluation();
+      dismissAutoPauseBuffer('cancel');
+      if (autoRunning) {
+        autoInterruptedVideoId = activeVideoId;
+        cancelAiJob(true);
+        autoEvaluationState.status = 'idle';
+        autoEvaluationState.message = '';
+        statusMessage = '已取消自动翻译任务';
+      }
+      update();
+    } else {
+      update();
+      const interrupted = Boolean(autoInterruptedVideoId) && autoInterruptedVideoId === activeVideoId;
+      autoInterruptedVideoId = '';
+      if (getAutoTranslate() && activeMode === 'ai' && !activeJobId && !isDirectTranslating && (interrupted || cues.length === 0)) {
+        void evaluateAutoTranslation(interrupted);
+      }
+    }
+    refreshUI();
+  }
+
+  // ===== First-run Guide =====
+  // 0 = 未打开。输入先存在草稿里，第 2 步点“下一步”才写入设置
+  let guideStep = 0;
+  let guideCollapsed = false;
+  let guideDraft = null;
+  let guideTestSeq = 0;
+
+  const GUIDE_TITLES = ['连接翻译服务', '自动翻译', '设置完成'];
+  const DIRECT_PRESETS = {
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' }
+  };
+
+  function openGuide(isFirstRun = false) {
+    guideDraft = {
+      mode: getWorkMode(),
+      endpoint: getApiEndpoint(),
+      token: getApiToken(),
+      provider: getDirectProvider(),
+      key: getDirectApiKey(),
+      baseUrl: getDirectBaseUrl(),
+      model: getDirectModel(),
+      auto: isFirstRun ? true : getAutoTranslate()
+    };
+    guideStep = 1;
+    guideCollapsed = false;
+    $('guide-endpoint').value = guideDraft.endpoint;
+    $('guide-token').value = guideDraft.token;
+    $('guide-direct-provider').value = guideDraft.provider;
+    $('guide-direct-key').value = guideDraft.key;
+    $('guide-direct-url').value = guideDraft.baseUrl;
+    $('guide-direct-model').value = guideDraft.model;
+    $('guide-auto').checked = guideDraft.auto;
+    setGuideTestResult('', '');
+    renderGuide();
+  }
+
+  function closeGuide() {
+    guideStep = 0;
+    guideDraft = null;
+    guideTestSeq++;
+    markOnboarded();
+    renderGuide();
+  }
+
+  function collapseGuide(collapsed) {
+    guideCollapsed = collapsed;
+    if (!collapsed && opened) closePanel();
+    renderGuide();
+  }
+
+  function renderGuide() {
+    const card = $('guide');
+    if (!card) return;
+    card.hidden = guideStep === 0 || guideCollapsed;
+    $('guide-chip').hidden = guideStep === 0 || !guideCollapsed;
+    if (guideStep === 0) return;
+    $('guide-chip').textContent = `继续设置 Cue · ${guideStep}/3`;
+    $('guide-step').textContent = `第 ${guideStep} 步，共 3 步`;
+    $('guide-title').textContent = GUIDE_TITLES[guideStep - 1];
+    for (const n of [1, 2, 3]) $(`guide-page-${n}`).hidden = guideStep !== n;
+    const direct = guideDraft.mode === 'direct';
+    $('guide-hub').hidden = direct;
+    $('guide-direct').hidden = !direct;
+    $('guide-mode-hub').classList.toggle('active', !direct);
+    $('guide-mode-direct').classList.toggle('active', direct);
+    const missing = direct ? !guideDraft.key.trim() : !guideDraft.token.trim();
+    $('guide-missing').hidden = !missing;
+    $('guide-missing').textContent = missing ? `还没有填 ${direct ? 'API Key' : 'Token'}，填好之前无法翻译。可以返回上一步填写。` : '';
+    $('guide-skip').hidden = guideStep === 3;
+    $('guide-back').hidden = guideStep === 1;
+    $('guide-next').textContent = guideStep === 3 ? '完成' : '下一步';
+  }
+
+  function setGuideTestResult(kind, text) {
+    const el = $('guide-test-result');
+    el.className = `guide-result ${kind}`;
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
+  // 请求需要 Token 的 /models，区分连上了、Token 不对、连不上服务
+  async function testGuideConnection() {
+    const endpoint = guideDraft.endpoint.trim().replace(/\/+$/, '');
+    const token = guideDraft.token.trim();
+    const seq = ++guideTestSeq;
+    if (!token) {
+      setGuideTestResult('error', '请先粘贴 Token。');
+      return;
+    }
+    setGuideTestResult('pending', '正在连接…');
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 8000);
+    let kind = 'error';
+    let text = '连不上服务：请检查网络和服务地址，确认服务正在运行。';
+    try {
+      const resp = await fetch(`${endpoint}/models`, {
+        headers: { 'X-Requested-With': 'CueNativeTranslator', 'X-Cue-Token': token },
+        mode: 'cors',
+        signal: abort.signal
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        text = 'Token 不对：服务拒绝了它，请重新复制完整的 Token。';
+      } else if (!resp.ok) {
+        text = `连不上服务：这个地址返回了 HTTP ${resp.status}。`;
+      } else {
+        const data = await resp.json();
+        if (Array.isArray(data?.models) || Array.isArray(data?.providers)) {
+          kind = 'ok';
+          text = '连上了，Token 有效。';
+        } else {
+          text = '连不上服务：这个地址的回应不是 Cue 翻译服务。';
+        }
+      }
+    } catch (e) {
+    } finally {
+      clearTimeout(timer);
+    }
+    // 期间改过输入或关了引导，丢弃这次结果
+    if (seq === guideTestSeq) setGuideTestResult(kind, text);
+  }
+
+  function commitGuideSettings() {
+    const d = guideDraft;
+    const before = [getWorkMode(), getApiEndpoint(), getApiToken(), getDirectApiKey(), getDirectBaseUrl(), getDirectModel()].join('\n');
+    setWorkMode(d.mode);
+    const endpoint = d.endpoint.trim().replace(/\/+$/, '');
+    if (endpoint && endpoint !== getApiEndpoint()) setApiEndpoint(endpoint);
+    setApiToken(d.token);
+    if (d.mode === 'direct') {
+      setDirectProvider(d.provider);
+      setDirectApiKey(d.key.trim());
+      setDirectBaseUrl(d.baseUrl.trim());
+      setDirectModel(d.model.trim());
+    }
+    const connectionChanged = before !== [getWorkMode(), getApiEndpoint(), getApiToken(), getDirectApiKey(), getDirectBaseUrl(), getDirectModel()].join('\n');
+    if (connectionChanged) {
+      void fetchRemoteModels();
+      void fetchEpisodeLibrary(getKey());
+    }
+    if (d.auto !== getAutoTranslate()) {
+      toggleAutoTranslate(d.auto);
+    } else if (d.auto && connectionChanged && cues.length === 0 && !activeJobId) {
+      void evaluateAutoTranslation(true);
+    }
+    refreshUI();
+  }
+
+  function initGuide() {
+    const bind = (id, field) => {
+      $(id).oninput = (e) => {
+        guideDraft[field] = e.target.value;
+        guideTestSeq++;
+        setGuideTestResult('', '');
+      };
+    };
+    bind('guide-endpoint', 'endpoint');
+    bind('guide-token', 'token');
+    bind('guide-direct-key', 'key');
+    bind('guide-direct-url', 'baseUrl');
+    bind('guide-direct-model', 'model');
+    $('guide-direct-provider').onchange = (e) => {
+      guideDraft.provider = e.target.value;
+      const preset = DIRECT_PRESETS[guideDraft.provider];
+      if (preset) {
+        Object.assign(guideDraft, preset);
+        $('guide-direct-url').value = preset.baseUrl;
+        $('guide-direct-model').value = preset.model;
+      }
+    };
+    $('guide-mode-hub').onclick = () => { guideDraft.mode = 'hub'; renderGuide(); };
+    $('guide-mode-direct').onclick = () => { guideDraft.mode = 'direct'; renderGuide(); };
+    $('guide-test').onclick = () => { void testGuideConnection(); };
+    $('guide-auto').onchange = (e) => { guideDraft.auto = Boolean(e.target.checked); };
+    $('guide-skip').onclick = closeGuide;
+    $('guide-collapse').onclick = () => collapseGuide(true);
+    $('guide-chip').onclick = () => collapseGuide(false);
+    $('guide-back').onclick = () => { guideStep = Math.max(1, guideStep - 1); renderGuide(); };
+    $('guide-next').onclick = () => {
+      if (guideStep === 3) {
+        closeGuide();
+        return;
+      }
+      if (guideStep === 2) commitGuideSettings();
+      guideStep++;
+      renderGuide();
+    };
+    // 在引导里打字时，不把按键传给 Netflix 播放器快捷键
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      $('guide').addEventListener(type, (e) => {
+        e.stopPropagation();
+        if (type === 'keydown' && e.key === 'Escape') collapseGuide(true);
+      });
+    }
+    $('btn-reopen-guide').onclick = () => {
+      closePanel();
+      openGuide(false);
+    };
   }
 
   // ===== Stage 15: Pure Frontend Direct Translation Mode (Dual-Track Architecture) =====
@@ -4038,6 +4285,100 @@
         overflow-wrap: anywhere;
       }
 
+      /* 总开关：面板滚动时固定在顶部 */
+      .master-row {
+        position: sticky;
+        top: -6px;
+        z-index: 2;
+        box-shadow: 0 -9px 0 var(--cue-bg), 0 6px 0 var(--cue-bg);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        width: 100%;
+        margin: 0 0 10px;
+        padding: 9px 10px;
+        border: 1px solid var(--cue-border-hover);
+        border-radius: 8px;
+        background: var(--cue-elevated);
+        color: var(--cue-text);
+        text-align: left;
+      }
+      .master-title { display: block; font-size: 12px; font-weight: 650; }
+      .master-desc { display: block; margin-top: 2px; font-size: 10px; color: var(--cue-muted); }
+      .switch {
+        position: relative;
+        flex-shrink: 0;
+        width: 34px;
+        height: 20px;
+        border-radius: 999px;
+        background: #4b5058;
+        transition: background .12s ease;
+      }
+      .switch::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform .12s ease;
+      }
+      .master-row[aria-checked="true"] .switch { background: #16a34a; }
+      .master-row[aria-checked="true"] .switch::after { transform: translateX(14px); }
+      #toggle.cue-off { color: var(--cue-muted); border-style: dashed; }
+      #toggle.cue-off svg { opacity: .5; }
+
+      /* 首次引导：停在右上角，不加遮罩，不挡住画面中部 */
+      #guide, #guide-chip {
+        position: fixed;
+        top: 132px;
+        right: 24px;
+        pointer-events: auto;
+        border: 1px solid var(--cue-border-hover);
+        background: var(--cue-bg);
+        color: var(--cue-text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      }
+      #guide {
+        display: flex;
+        flex-direction: column;
+        width: min(340px, calc(100vw - 16px));
+        max-height: calc(100vh - 140px);
+        border-radius: 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        text-align: left;
+      }
+      @media (max-width: 420px) { #guide, #guide-chip { right: 8px; } }
+      #guide-chip { padding: 7px 12px; border-radius: 999px; font-size: 12px; }
+      #guide-chip.cue-hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+      .guide-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 12px 14px 0; }
+      .guide-step { font-size: 10px; color: var(--cue-muted); }
+      .guide-title { font-size: 14px; font-weight: 650; }
+      .guide-body { overflow-y: auto; min-height: 0; padding: 10px 14px; }
+      .guide-body p { margin: 0 0 8px; color: #d1d5db; }
+      .guide-body label.guide-field { display: block; margin: 8px 0 0; font-size: 10.5px; color: var(--cue-muted); }
+      .guide-field input, .guide-field select { display: block; width: 100%; margin-top: 3px; padding: 6px 8px; font-size: 12px; }
+      .guide-body a { color: #93c5fd; }
+      .guide-check { display: flex; gap: 8px; align-items: center; margin-top: 10px; font-weight: 600; cursor: pointer; }
+      .guide-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--cue-accent); }
+      .guide-result { margin-top: 8px; }
+      .guide-result.ok { color: #4ade80; }
+      .guide-result.error { color: #f87171; }
+      .guide-result.pending { color: var(--cue-muted); }
+      .guide-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--cue-border); }
+      .guide-foot .spacer { flex: 1; }
+      #guide .step-button { min-height: 30px; padding: 4px 12px; font-size: 11.5px; }
+      #guide .guide-primary { background: var(--cue-accent); border-color: var(--cue-accent); color: #fff; font-weight: 650; }
+      .text-button { border: 0; background: none; padding: 4px 2px; color: var(--cue-muted); font-size: 11px; text-decoration: underline; }
+      .text-button:hover { color: var(--cue-text); }
+      @media (prefers-reduced-motion: reduce) {
+        .switch, .switch::after { transition: none; }
+      }
+
       .cue-buffer-toast {
         position: fixed;
         top: 50%;
@@ -4073,6 +4414,60 @@
       <span id="toggle-label">Cue</span>
     </button>
 
+    <button id="guide-chip" hidden>继续设置 Cue</button>
+
+    <div id="guide" role="dialog" aria-labelledby="guide-title" hidden>
+      <div class="guide-head">
+        <div>
+          <div id="guide-step" class="guide-step"></div>
+          <div id="guide-title" class="guide-title"></div>
+        </div>
+        <button id="guide-collapse" class="text-button">收起</button>
+      </div>
+      <div class="guide-body">
+        <div id="guide-page-1">
+          <div class="segmented">
+            <button id="guide-mode-hub">私有服务</button>
+            <button id="guide-mode-direct">直连模式</button>
+          </div>
+          <div id="guide-hub">
+            <label class="guide-field">服务地址（已填好）<input id="guide-endpoint" type="text" autocomplete="off" spellcheck="false"></label>
+            <label class="guide-field">Token<input id="guide-token" type="password" autocomplete="off" placeholder="粘贴访问 Token"></label>
+            <p style="margin-top:6px"><a href="https://wiki.drycola.com/monitor/" target="_blank" rel="noopener noreferrer">到 Cue 字幕工具页获取 Token ↗</a></p>
+            <button id="guide-test" class="step-button">测试连接</button>
+            <div id="guide-test-result" class="guide-result" role="status" hidden></div>
+          </div>
+          <div id="guide-direct" hidden>
+            <label class="guide-field">服务商<select id="guide-direct-provider">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI</option>
+              <option value="custom">自定义兼容接口</option>
+            </select></label>
+            <label class="guide-field">API Key（只保存在本机浏览器）<input id="guide-direct-key" type="password" autocomplete="off" placeholder="sk-..."></label>
+            <label class="guide-field">Base URL<input id="guide-direct-url" type="text" autocomplete="off" spellcheck="false"></label>
+            <label class="guide-field">模型名称<input id="guide-direct-model" type="text" autocomplete="off" spellcheck="false"></label>
+          </div>
+        </div>
+        <div id="guide-page-2" hidden>
+          <p>开启后，没有中文字幕的剧集会自动翻译成简体中文。</p>
+          <p>翻译会消耗所选模型的额度。</p>
+          <label class="guide-check"><input id="guide-auto" type="checkbox"><span>自动翻译</span></label>
+          <div id="guide-missing" class="guide-result error" hidden></div>
+        </div>
+        <div id="guide-page-3" hidden>
+          <p><b>Cue 按钮</b>在画面右上角。播放时它会自动隐藏，移动鼠标就会出现。</p>
+          <p><b>总开关</b>在 Cue 面板顶部，关掉后不显示字幕，也不自动翻译。</p>
+          <p>自动翻译支持<b>日语和英语</b>字幕。</p>
+        </div>
+      </div>
+      <div class="guide-foot">
+        <button id="guide-skip" class="text-button">跳过</button>
+        <span class="spacer"></span>
+        <button id="guide-back" class="step-button">上一步</button>
+        <button id="guide-next" class="step-button guide-primary">下一步</button>
+      </div>
+    </div>
+
     <div id="panel" hidden>
       <div class="header" id="panel-header" title="按住拖拽面板">
         <div class="header-left">
@@ -4080,7 +4475,7 @@
           <div>
             <div class="title">
               <span>Cue</span>
-              <span class="version-tag">v0.3.7</span>
+              <span class="version-tag">v${VERSION}</span>
             </div>
             <div class="subtitle">SUBTITLE OVERLAY</div>
           </div>
@@ -4089,6 +4484,14 @@
           ${icon('close', 15)}
         </button>
       </div>
+
+      <button id="btn-master" class="master-row" role="switch" aria-checked="true">
+        <span>
+          <span class="master-title">Cue 总开关</span>
+          <span id="master-desc" class="master-desc"></span>
+        </span>
+        <span class="switch" aria-hidden="true"></span>
+      </button>
 
       <!-- Mode & Tab Switcher: [ 🤖 AI 智能字幕 | 📁 本地导入字幕 | 🎨 样式菜单 ] -->
       <div class="mode-switcher">
@@ -4474,6 +4877,7 @@
       </div>
 
       <div id="status">尚未导入字幕</div>
+      <button id="btn-reopen-guide" class="text-button" style="margin-top:6px;">重新查看引导</button>
     </div>
   `;
 
@@ -4567,6 +4971,16 @@
       $('toggle-label').textContent = 'Cue';
     }
 
+    const enabled = isCueEnabled();
+    if (!enabled) {
+      const running = (activeJobId || isDirectTranslating) && currentJobStatus && currentJobStatus.percent < 100;
+      $('toggle-label').textContent = running ? `Cue · 关 · ${(currentJobStatus.percent || 0).toFixed(0)}%` : 'Cue · 关';
+    }
+    $('toggle').classList.toggle('cue-off', !enabled);
+    $('toggle').title = enabled ? 'Cue' : 'Cue 已关闭，点开可重新打开';
+    $('btn-master').setAttribute('aria-checked', enabled ? 'true' : 'false');
+    $('master-desc').textContent = enabled ? '已开启' : '已关闭：不显示字幕，不自动翻译';
+
     // Mode Switcher buttons & sections
     $('btn-mode-ai').classList.toggle('active', activeTab === 'ai');
     $('btn-mode-local').classList.toggle('active', activeTab === 'local');
@@ -4645,6 +5059,11 @@
         autoDescEl.textContent = '就绪 · 换集或播放时自动优先匹配中文缓存';
         autoDescEl.style.color = 'var(--cue-muted)';
       }
+    }
+
+    if (!enabled && $('ai-auto-status-desc')) {
+      $('ai-auto-status-desc').textContent = 'Cue 已关闭，重新打开后按此设置执行';
+      $('ai-auto-status-desc').style.color = 'var(--cue-muted)';
     }
 
     // Dynamic Badges for Collapsible Details
@@ -4972,6 +5391,7 @@
 
   $('toggle').onclick = () => {
     recordActivity();
+    if (guideStep && !guideCollapsed) collapseGuide(true);
     opened = !opened;
     panel.hidden = !opened;
     $('toggle').classList.toggle('active', opened);
@@ -4985,9 +5405,13 @@
   };
 
   $('close').onclick = closePanel;
+  $('btn-master').onclick = () => {
+    setCueEnabled(!isCueEnabled());
+    recordActivity();
+  };
 
   // Hover UI for auto hide
-  for (const el of [$('toggle'), panel]) {
+  for (const el of [$('toggle'), panel, $('guide-chip')]) {
     el.addEventListener('mouseenter', () => { hoveringUI = true; recordActivity(); });
     el.addEventListener('mouseleave', () => { hoveringUI = false; recordActivity(); });
   }
@@ -5452,6 +5876,13 @@
   update();
   updateControls();
 
+  // 只在从未配置过时自动弹出；已有 Token 或直连 Key 的老用户直接记为已完成
+  initGuide();
+  if (!isOnboarded()) {
+    if (getApiToken() || getDirectApiKey()) markOnboarded();
+    else openGuide(true);
+  }
+
   // Expose test inspection hooks for real headless test verification
   if (typeof window !== 'undefined') {
     window.__cueTestContext = {
@@ -5480,6 +5911,8 @@
       save,
       restore,
       // Stage 11 additions
+      isCueEnabled,
+      setCueEnabled,
       getAutoTranslate,
       setAutoTranslate,
       toggleAutoTranslate,
