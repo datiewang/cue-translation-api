@@ -60,6 +60,8 @@ def make_request(path, method="GET", data=None, headers=None):
     if data is not None:
         body = json.dumps(data).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
+    elif method == "POST":
+        req_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req) as resp:
@@ -2393,7 +2395,7 @@ def test_stage11_auto_translation_and_style_migration():
 def test_stage14_settings_persistence():
     print("\n--- Test 21: Stage 14 - Settings & Font Scale Persistence, Episode Decoupling & Reset ---")
     script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
-    downloads_path = "/home/deck/Downloads/Cue_Native_Translator_v0.2.user.js"
+    downloads_path = os.path.expanduser("~/Downloads/Cue_Native_Translator_v0.2.user.js")
     assert os.path.exists(script_path), f"Userscript not found: {script_path}"
 
     with open(script_path, "r", encoding="utf-8") as f:
@@ -2794,7 +2796,7 @@ def test_stage15_micro_batch_speculative_cache_and_direct_mode():
 
     # 2. Userscript static assertions
     script_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
-    downloads_path = "/home/deck/Downloads/Cue_Native_Translator_v0.2.user.js"
+    downloads_path = os.path.expanduser("~/Downloads/Cue_Native_Translator_v0.2.user.js")
     assert os.path.exists(script_path), f"Userscript not found: {script_path}"
 
     with open(script_path, "r", encoding="utf-8") as f:
@@ -3220,12 +3222,13 @@ def test_stage17_show_metadata_and_library_resolution():
     print("  [PASS] COALESCE non-overwrite on re-translation without metadata verified")
 
     # 5. Verify Userscript getNetflixShowMetadata function in Node.js
+    userscript_js_path = os.path.join(BASE_DIR, "userscript", "Cue_Native_Translator_v0.2.user.js")
     node_script = """
     const vm = require('vm');
     const fs = require('fs');
     const assert = require('assert');
 
-    const scriptCode = fs.readFileSync('/home/deck/cue-translation-api/userscript/Cue_Native_Translator_v0.2.user.js', 'utf8');
+    const scriptCode = fs.readFileSync(""" + json.dumps(userscript_js_path) + """, 'utf8');
 
     let docTitle = 'Netflix - 我家的故事 - 第 1 季 第 3 集';
     let domElements = {

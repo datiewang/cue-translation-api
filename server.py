@@ -27,6 +27,7 @@ import logging
 import sqlite3
 import shutil
 import subprocess
+import tempfile
 import threading
 from urllib.parse import urlparse, parse_qs
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -50,8 +51,8 @@ MAX_IN_MEMORY_JOBS = 50
 
 AGY_PATH = os.path.expanduser("~/.local/bin/agy")
 CODEX_PATH = os.path.expanduser("~/.local/bin/codex")
-# 本地 llama.cpp（OpenAI 兼容接口）。可用环境变量覆盖；服务端未开 API Key 时不用设置 KEY。
-LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "http://datiewang.tailfb6ec.ts.net:8080/v1").rstrip("/")
+# 本地 llama.cpp（OpenAI 兼容接口）。未配置 LOCAL_LLM_URL 时该服务商显示为不可用。
+LOCAL_LLM_URL = os.environ.get("LOCAL_LLM_URL", "").strip().rstrip("/")
 LOCAL_LLM_API_KEY = os.environ.get("LOCAL_LLM_API_KEY", "")
 LOCAL_LLM_MODEL = os.environ.get("LOCAL_LLM_MODEL", "qwen4")
 CLAUDE_PATH = os.path.expanduser("~/.local/bin/claude")
@@ -720,7 +721,9 @@ def peek_default_agy_model():
 
 
 def _local_llm_status():
-    """快速探测本地 llama.cpp 是否在线（1 秒超时，避免拖慢 /v1/models）。"""
+    """快速探测本地 llama.cpp 是否在线（1 秒超时，避免拖慢 /v1/models）。未配置时直接返回 unavailable。"""
+    if not LOCAL_LLM_URL:
+        return "unavailable"
     import urllib.request
     try:
         base = LOCAL_LLM_URL[:-3] if LOCAL_LLM_URL.endswith("/v1") else LOCAL_LLM_URL
@@ -980,28 +983,31 @@ def call_agy_translation(prompt: str, model_base: str = None, effort: str = None
         "--effort", m_effort,
         "--output-format", "json",
         "--json-schema", json.dumps(schema),
-        "--dangerously-skip-permissions"
+        "--sandbox",
+        "--disable-slash-commands",
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True
-    )
-    if proc_tracker is not None:
-        proc_tracker.register(proc)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise TimeoutError(f"agy translation timed out after {timeout}s")
-    except Exception as e:
-        proc.kill()
-        raise e
-    finally:
+    with tempfile.TemporaryDirectory(prefix="cue-agy-") as empty_dir:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=empty_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
         if proc_tracker is not None:
-            proc_tracker.unregister(proc)
+            proc_tracker.register(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise TimeoutError(f"agy translation timed out after {timeout}s")
+        except Exception as e:
+            proc.kill()
+            raise e
+        finally:
+            if proc_tracker is not None:
+                proc_tracker.unregister(proc)
 
     if proc.returncode != 0:
         raise RuntimeError(f"agy exited with code {proc.returncode}: {stderr}")
@@ -1065,60 +1071,66 @@ def call_codex_translation(prompt: str, model_base: str = "gpt-6.1-sol", effort:
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as of:
         out_file = of.name
     
-    cmd = [
-        CODEX_PATH,
-        "exec",
-        "-m", m_base,
-        "-c", f'model_reasoning_effort="{m_effort}"',
-        "--skip-git-repo-check",
-        "--ephemeral",
-        "--output-schema", schema_file,
-        "-o", out_file,
-        prompt
-    ]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
-        if proc_tracker is not None:
-            proc_tracker.register(proc)
+    with tempfile.TemporaryDirectory(prefix="cue-codex-") as empty_dir:
+        cmd = [
+            CODEX_PATH,
+            "exec",
+            "-m", m_base,
+            "-c", f'model_reasoning_effort="{m_effort}"',
+            "-s", "read-only",
+            "-C", empty_dir,
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--output-schema", schema_file,
+            "-o", out_file,
+            prompt
+        ]
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise TimeoutError(f"codex translation timed out after {timeout}s")
-        except Exception as e:
-            proc.kill()
-            raise e
-        finally:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=empty_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True
+            )
             if proc_tracker is not None:
-                proc_tracker.unregister(proc)
+                proc_tracker.register(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise TimeoutError(f"codex translation timed out after {timeout}s")
+            except Exception as e:
+                proc.kill()
+                raise e
+            finally:
+                if proc_tracker is not None:
+                    proc_tracker.unregister(proc)
 
-        if proc.returncode != 0:
-            raise RuntimeError(f"codex exited with code {proc.returncode}: {stderr}")
+            if proc.returncode != 0:
+                raise RuntimeError(f"codex exited with code {proc.returncode}: {stderr}")
 
-        with open(out_file, "r", encoding="utf-8") as f:
-            content = f.read()
-        data = json.loads(content)
-        if isinstance(data, dict) and "translations" in data:
-            return data["translations"]
-        raise ValueError(f"Unexpected codex output format: {content[:300]}")
-    finally:
-        for fpath in (schema_file, out_file):
-            if os.path.exists(fpath):
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
+            with open(out_file, "r", encoding="utf-8") as f:
+                content = f.read()
+            data = json.loads(content)
+            if isinstance(data, dict) and "translations" in data:
+                return data["translations"]
+            raise ValueError(f"Unexpected codex output format: {content[:300]}")
+        finally:
+            for fpath in (schema_file, out_file):
+                if os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
 
 
 def call_local_translation(prompt: str, model_base: str = None, effort: str = "off", timeout: int = 900, proc_tracker: ProcTracker = None, model: str = None):
     """调用本机 llama.cpp 的 /chat/completions。关闭思考；用 json_schema 约束输出，保证返回合法 JSON。
     本地服务只有一个槽，并发批次会在服务端排队，所以超时给得比较长。"""
+    if not LOCAL_LLM_URL:
+        raise RuntimeError("LOCAL_LLM_URL is not configured")
     import urllib.request
     m_base = model or model_base or LOCAL_LLM_MODEL
     schema = {
@@ -1213,29 +1225,31 @@ def call_claude_translation(prompt: str, model_base: str = "claude-sonnet-5", ef
         "--output-format", "json",
         "--json-schema", json.dumps(schema),
         "--no-session-persistence",
-        "--dangerously-skip-permissions"
+        "--tools", ""
     ]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True
-    )
-    if proc_tracker is not None:
-        proc_tracker.register(proc)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise TimeoutError(f"claude translation timed out after {timeout}s")
-    except Exception as e:
-        proc.kill()
-        raise e
-    finally:
+    with tempfile.TemporaryDirectory(prefix="cue-claude-") as empty_dir:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=empty_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
         if proc_tracker is not None:
-            proc_tracker.unregister(proc)
+            proc_tracker.register(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise TimeoutError(f"claude translation timed out after {timeout}s")
+        except Exception as e:
+            proc.kill()
+            raise e
+        finally:
+            if proc_tracker is not None:
+                proc_tracker.unregister(proc)
 
     # Check for OAuth session expiration / authentication error
     is_oauth_error = False
@@ -2125,24 +2139,57 @@ class JobManager:
 JOB_MANAGER = JobManager()
 
 
+def get_extra_allowed_origins() -> list:
+    extra = os.environ.get("CUE_ALLOWED_ORIGINS", "")
+    if not extra:
+        return []
+    return [o.strip().rstrip("/") for o in extra.split(",") if o.strip()]
+
+
 def is_allowed_origin(origin: str) -> bool:
     if not origin:
         return False
-    if origin in (
-        "https://www.netflix.com",
-        "https://remote.drycola.com",
-        "https://faye.tailfb6ec.ts.net",
-    ):
+    origin_norm = origin.strip().rstrip("/")
+    if origin_norm == "https://www.netflix.com":
         return True
-    if origin.startswith("chrome-extension://") or origin.startswith("safari-web-extension://"):
+    if origin_norm.startswith("chrome-extension://") or origin_norm.startswith("safari-web-extension://"):
         return True
-    if re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin):
+    if re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin_norm):
         return True
-    extra = os.environ.get("CUE_ALLOWED_ORIGINS", "")
-    if extra:
-        extra_origins = [o.strip() for o in extra.split(",") if o.strip()]
-        if origin in extra_origins:
-            return True
+    if origin_norm in get_extra_allowed_origins():
+        return True
+    return False
+
+
+def _extract_host_hostname(host_header: str) -> str:
+    if not host_header:
+        return ""
+    raw = host_header.strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(f"http://{raw}")
+        return (parsed.hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def is_allowed_host(host_header: str) -> bool:
+    hostname = _extract_host_hostname(host_header)
+    if not hostname:
+        return False
+    if hostname in ("127.0.0.1", "localhost", "::1"):
+        return True
+    configured_bind = (os.environ.get("CUE_API_HOST", HOST) or "").strip().lower()
+    if configured_bind and configured_bind not in ("0.0.0.0", "::") and hostname == configured_bind:
+        return True
+    for origin in get_extra_allowed_origins():
+        try:
+            parsed = urlparse(origin)
+            if parsed.hostname and parsed.hostname.lower() == hostname:
+                return True
+        except Exception:
+            continue
     return False
 
 
@@ -2150,11 +2197,10 @@ class CueRequestHandler(BaseHTTPRequestHandler):
     server_version = "CueTranslationAPI/1.0.0"
 
     def _send_cors_headers(self):
-        origin = self.headers.get("Origin", "")
-        if is_allowed_origin(origin):
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
-        else:
-            self.send_header("Access-Control-Allow-Origin", "https://www.netflix.com")
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cue-Token, X-Requested-With")
         self.send_header("Access-Control-Allow-Credentials", "true")
@@ -2169,7 +2215,19 @@ class CueRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_host_and_origin(self) -> bool:
+        if not is_allowed_host(self.headers.get("Host", "")):
+            self._send_json(403, {"error": "Forbidden: disallowed Host header"})
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not is_allowed_origin(origin):
+            self._send_json(403, {"error": "Forbidden: disallowed Origin"})
+            return False
+        return True
+
     def do_OPTIONS(self):
+        if not self._check_host_and_origin():
+            return
         self.send_response(204)
         self._send_cors_headers()
         self.end_headers()
@@ -2183,18 +2241,7 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             path = "/"
         return path, parse_qs(parsed.query)
 
-    def _check_auth(self, normalized_path: str, query_params: dict) -> bool:
-        if normalized_path in ("/v1/health", "/health"):
-            return True
-
-        # Check loopback bypass: client IP is 127.0.0.1 and no external X-Forwarded-For header
-        client_ip = self.client_address[0]
-        x_forwarded = self.headers.get("X-Forwarded-For")
-        if client_ip in ("127.0.0.1", "::1") and not x_forwarded:
-            # Local loopback bypass allowed
-            return True
-
-        # Token checks
+    def _has_valid_token(self, query_params: dict) -> bool:
         token_hdr = self.headers.get("X-Cue-Token")
         if token_hdr and token_hdr.strip() == ACTIVE_TOKEN:
             return True
@@ -2211,7 +2258,34 @@ class CueRequestHandler(BaseHTTPRequestHandler):
 
         return False
 
+    def _check_auth(self, normalized_path: str, query_params: dict) -> bool:
+        if normalized_path in ("/v1/health", "/health"):
+            return True
+
+        # Check loopback bypass: client IP is 127.0.0.1 and no external X-Forwarded-For header
+        client_ip = self.client_address[0]
+        x_forwarded = self.headers.get("X-Forwarded-For")
+        if client_ip in ("127.0.0.1", "::1") and not x_forwarded:
+            # Local loopback bypass allowed
+            return True
+
+        return self._has_valid_token(query_params)
+
+    def _check_mutation_headers(self, query_params: dict, require_json: bool = False) -> bool:
+        x_req_with = (self.headers.get("X-Requested-With") or "").strip()
+        if x_req_with != "CueNativeTranslator" and not self._has_valid_token(query_params):
+            self._send_json(403, {"error": "Forbidden: missing X-Requested-With header or valid API token"})
+            return False
+        if require_json:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "Unsupported Media Type: Content-Type must be application/json"})
+                return False
+        return True
+
     def do_GET(self):
+        if not self._check_host_and_origin():
+            return
         normalized_path, query_params = self._normalize_path(self.path)
 
         if not self._check_auth(normalized_path, query_params):
@@ -2398,11 +2472,46 @@ class CueRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": f"Unknown endpoint: {self.path}"})
 
-    def do_POST(self):
+    def do_DELETE(self):
+        if not self._check_host_and_origin():
+            return
         normalized_path, query_params = self._normalize_path(self.path)
 
         if not self._check_auth(normalized_path, query_params):
             self._send_json(401, {"error": "Unauthorized: invalid or missing API token"})
+            return
+
+        if not self._check_mutation_headers(query_params, require_json=False):
+            return
+
+        m_job = re.match(r"^/v1/jobs/([^/?#]+)$", normalized_path)
+        if m_job:
+            job_id = m_job.group(1)
+            job = JOB_MANAGER.get_job(job_id)
+            if not job:
+                self._send_json(404, {"error": f"Job {job_id} not found"})
+                return
+            job.cancel()
+            self._send_json(200, {
+                "jobId": job.id,
+                "status": "cancelled",
+                "message": "任务已取消",
+                "progress": job.to_progress_dict()
+            })
+            return
+
+        self._send_json(404, {"error": f"Unknown endpoint: {self.path}"})
+
+    def do_POST(self):
+        if not self._check_host_and_origin():
+            return
+        normalized_path, query_params = self._normalize_path(self.path)
+
+        if not self._check_auth(normalized_path, query_params):
+            self._send_json(401, {"error": "Unauthorized: invalid or missing API token"})
+            return
+
+        if not self._check_mutation_headers(query_params, require_json=True):
             return
 
         content_len = int(self.headers.get("Content-Length", 0))

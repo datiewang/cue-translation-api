@@ -1,10 +1,24 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const CHROME = '/home/deck/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome';
-const USERSCRIPT_PATH = '/home/deck/cue-translation-api/userscript/Cue_Native_Translator_v0.2.user.js';
-const OUT_DIR = '/home/deck/cue-translation-api/screenshots';
+function resolveChromePath() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const playwrightRoot = path.join(os.homedir(), '.cache', 'ms-playwright');
+  if (fs.existsSync(playwrightRoot)) {
+    const dirs = fs.readdirSync(playwrightRoot).filter((d) => d.startsWith('chromium-')).sort().reverse();
+    for (const dir of dirs) {
+      const candidate = path.join(playwrightRoot, dir, 'chrome-linux64', 'chrome');
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return 'chromium';
+}
+
+const CHROME = resolveChromePath();
+const USERSCRIPT_PATH = path.join(__dirname, 'userscript', 'Cue_Native_Translator_v0.2.user.js');
+const OUT_DIR = path.join(__dirname, 'screenshots');
 
 const states = [
   {

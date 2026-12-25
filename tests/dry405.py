@@ -79,8 +79,11 @@ class Server:
         raise RuntimeError("服务没起来")
 
     def call(self, path, body=None):
-        req = urllib.request.Request(self.base + path, headers={"X-Cue-Token": TOKEN},
-                                     data=json.dumps(body).encode() if body else None)
+        headers = {"X-Cue-Token": TOKEN}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, headers=headers,
+                                     data=json.dumps(body).encode() if body is not None else None)
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read())
 

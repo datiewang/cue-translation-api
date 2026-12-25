@@ -108,9 +108,7 @@
 
   // Settings & Presets
   const DEFAULT_ENDPOINTS = [
-    { label: 'Caddy 网关 (推荐)', url: 'https://remote.drycola.com/cue-api/v1' },
-    { label: 'Tailscale 直连', url: 'https://faye.tailfb6ec.ts.net/cue-api/v1' },
-    { label: '本机回环 (18092)', url: 'http://127.0.0.1:18092/cue-api/v1' }
+    { label: '本机服务 (18092)', url: 'http://127.0.0.1:18092/cue-api/v1' }
   ];
 
   const FONT_FAMILY_MAP = {
@@ -3633,7 +3631,10 @@
         return;
       }
       try {
-        const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'CueNativeTranslator'
+        };
         if (token) headers['X-Cue-Token'] = token;
         const resp = await fetch(`${endpoint}/jobs/${jobId}?include_partial=1`, { headers, mode: 'cors' });
         if (!resp.ok) return;
@@ -3726,7 +3727,10 @@
       try {
         const endpoint = getApiEndpoint();
         const token = getApiToken();
-        const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'CueNativeTranslator'
+        };
         if (token) headers['X-Cue-Token'] = token;
         fetch(`${endpoint}/jobs/${jobToCancel}/cancel`, { method: 'POST', headers, mode: 'cors' }).catch(() => {});
       } catch (e) {
