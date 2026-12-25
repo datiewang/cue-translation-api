@@ -2808,16 +2808,96 @@
   let guideTestSeq = 0;
 
   const GUIDE_TITLES = ['连接翻译服务', '自动翻译', '设置完成'];
+  const LOCAL_DEFAULT_ENDPOINT = 'http://127.0.0.1:18092/cue-api/v1';
+  const CUE_REPO_URL = 'https://github.com/datiewang/cue-translation-api';
   const DIRECT_PRESETS = {
     deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' }
   };
 
+  function isLoopbackEndpoint(url) {
+    if (!url) return false;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function pickGuideProviderModel(pObj) {
+    const models = Array.isArray(pObj?.models) ? pObj.models : [];
+    const defaultId = pObj?.default_model || models[0]?.id || '';
+    const mObj = models.find((m) => m.id === defaultId) || models[0] || null;
+    const efforts = Array.isArray(mObj?.efforts) && mObj.efforts.length ? mObj.efforts : ['low', 'medium', 'high'];
+    const effort = (mObj?.default_effort && efforts.includes(mObj.default_effort)) ? mObj.default_effort : efforts[0];
+    return {
+      modelId: mObj?.id || defaultId,
+      modelName: mObj?.name || mObj?.id || defaultId,
+      effort
+    };
+  }
+
+  function resetGuideProbe() {
+    guideTestSeq++;
+    setGuideTestResult('', '');
+    if (!guideDraft) return;
+    guideDraft.remoteProviders = null;
+    guideDraft.okProviders = [];
+    guideDraft.testedOkCount = null;
+    guideDraft.selectedProvider = '';
+    guideDraft.selectedModel = '';
+    guideDraft.selectedEffort = '';
+    renderGuideProviders();
+  }
+
+  function renderGuideProviders() {
+    const wrap = $('guide-provider-wrap');
+    const sel = $('guide-provider');
+    const hint = $('guide-provider-model');
+    if (!wrap || !sel || !hint) return;
+    const ok = Array.isArray(guideDraft?.okProviders) ? guideDraft.okProviders : [];
+    const show = guideDraft && guideDraft.mode !== 'direct' && ok.length > 0;
+    wrap.hidden = !show;
+    if (!show) {
+      sel.innerHTML = '';
+      hint.textContent = '';
+      return;
+    }
+    const cur = ok.some((p) => p.id === guideDraft.selectedProvider) ? guideDraft.selectedProvider : ok[0].id;
+    const pObj = ok.find((p) => p.id === cur) || ok[0];
+    const picked = pickGuideProviderModel(pObj);
+    guideDraft.selectedProvider = pObj.id;
+    guideDraft.selectedModel = picked.modelId;
+    guideDraft.selectedEffort = picked.effort;
+    sel.innerHTML = ok.map((p) =>
+      `<option value="${h(p.id)}" ${p.id === pObj.id ? 'selected' : ''}>${h(p.name || p.id)}</option>`
+    ).join('');
+    sel.value = pObj.id;
+    hint.textContent = picked.modelName ? `默认模型：${picked.modelName}` : '';
+  }
+
   function openGuide(isFirstRun = false) {
+    const savedEndpoint = (localStorage.getItem('cue_api_endpoint') || '').trim();
+    const savedToken = getApiToken();
+    const savedIsLoopback = isLoopbackEndpoint(savedEndpoint);
+    let initialMode = 'local';
+    if (!isFirstRun) {
+      if (getWorkMode() === 'direct') initialMode = 'direct';
+      else if (savedIsLoopback) initialMode = 'local';
+      else if (savedEndpoint || savedToken) initialMode = 'hub';
+    }
     guideDraft = {
-      mode: getWorkMode(),
-      endpoint: getApiEndpoint(),
-      token: getApiToken(),
+      mode: initialMode,
+      localEndpoint: savedIsLoopback ? savedEndpoint : LOCAL_DEFAULT_ENDPOINT,
+      hubEndpoint: (!isFirstRun && savedEndpoint && !savedIsLoopback) ? savedEndpoint : '',
+      hubToken: (!isFirstRun && !savedIsLoopback) ? savedToken : '',
+      remoteProviders: null,
+      okProviders: [],
+      testedOkCount: null,
+      selectedProvider: '',
+      selectedModel: '',
+      selectedEffort: '',
       provider: getDirectProvider(),
       key: getDirectApiKey(),
       baseUrl: getDirectBaseUrl(),
@@ -2826,14 +2906,16 @@
     };
     guideStep = 1;
     guideCollapsed = false;
-    $('guide-endpoint').value = guideDraft.endpoint;
-    $('guide-token').value = guideDraft.token;
+    $('guide-local-endpoint').value = guideDraft.localEndpoint;
+    $('guide-endpoint').value = guideDraft.hubEndpoint;
+    $('guide-token').value = guideDraft.hubToken;
     $('guide-direct-provider').value = guideDraft.provider;
     $('guide-direct-key').value = guideDraft.key;
     $('guide-direct-url').value = guideDraft.baseUrl;
     $('guide-direct-model').value = guideDraft.model;
     $('guide-auto').checked = guideDraft.auto;
     setGuideTestResult('', '');
+    renderGuideProviders();
     renderGuide();
   }
 
@@ -2861,14 +2943,32 @@
     $('guide-step').textContent = `第 ${guideStep} 步，共 3 步`;
     $('guide-title').textContent = GUIDE_TITLES[guideStep - 1];
     for (const n of [1, 2, 3]) $(`guide-page-${n}`).hidden = guideStep !== n;
-    const direct = guideDraft.mode === 'direct';
-    $('guide-hub').hidden = direct;
-    $('guide-direct').hidden = !direct;
-    $('guide-mode-hub').classList.toggle('active', !direct);
-    $('guide-mode-direct').classList.toggle('active', direct);
-    const missing = direct ? !guideDraft.key.trim() : !guideDraft.token.trim();
-    $('guide-missing').hidden = !missing;
-    $('guide-missing').textContent = missing ? `还没有填 ${direct ? 'API Key' : 'Token'}，填好之前无法翻译。可以返回上一步填写。` : '';
+    const mode = guideDraft.mode;
+    const isLocal = mode === 'local';
+    const isHub = mode === 'hub';
+    const isDirect = mode === 'direct';
+    $('guide-local').hidden = !isLocal;
+    $('guide-hub').hidden = !isHub;
+    $('guide-remote-test').hidden = isDirect;
+    $('guide-direct').hidden = !isDirect;
+    for (const [id, active] of [['guide-mode-local', isLocal], ['guide-mode-hub', isHub], ['guide-mode-direct', isDirect]]) {
+      const btn = $(id);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    }
+    renderGuideProviders();
+    let missingMsg = '';
+    if (isDirect && !guideDraft.key.trim()) {
+      missingMsg = '还没有填 API Key，填好之前无法翻译。可以返回上一步填写。';
+    } else if (isHub) {
+      if (!guideDraft.hubEndpoint.trim()) missingMsg = '还没有填服务地址，填好之前无法翻译。可以返回上一步填写。';
+      else if (!guideDraft.hubToken.trim()) missingMsg = '还没有填 Token，填好之前无法翻译。可以返回上一步填写。';
+    } else if (isLocal) {
+      if (!guideDraft.localEndpoint.trim()) missingMsg = '还没有填本机服务地址，填好之前无法翻译。可以返回上一步填写。';
+      else if (guideDraft.testedOkCount === 0) missingMsg = '还没有检测到可用的本机工具，请先安装并登录后再试。';
+    }
+    $('guide-missing').hidden = !missingMsg;
+    $('guide-missing').textContent = missingMsg;
     $('guide-skip').hidden = guideStep === 3;
     $('guide-back').hidden = guideStep === 1;
     $('guide-next').textContent = guideStep === 3 ? '完成' : '下一步';
@@ -2881,12 +2981,24 @@
     el.hidden = !text;
   }
 
-  // 请求需要 Token 的 /models，区分连上了、Token 不对、连不上服务
+  // 请求 /v1/models，区分连上了、Token 不对、连不上服务；本机模式免 Token
   async function testGuideConnection() {
-    const endpoint = guideDraft.endpoint.trim().replace(/\/+$/, '');
-    const token = guideDraft.token.trim();
+    const isLocal = guideDraft.mode === 'local';
+    const endpoint = (isLocal ? guideDraft.localEndpoint : guideDraft.hubEndpoint).trim().replace(/\/+$/, '');
+    const token = isLocal ? '' : guideDraft.hubToken.trim();
     const seq = ++guideTestSeq;
-    if (!token) {
+    guideDraft.remoteProviders = null;
+    guideDraft.okProviders = [];
+    guideDraft.testedOkCount = null;
+    guideDraft.selectedProvider = '';
+    guideDraft.selectedModel = '';
+    guideDraft.selectedEffort = '';
+    renderGuideProviders();
+    if (!endpoint) {
+      setGuideTestResult('error', isLocal ? '请先填写本机服务地址。' : '请先填写服务地址。');
+      return;
+    }
+    if (!isLocal && !token) {
       setGuideTestResult('error', '请先粘贴 Token。');
       return;
     }
@@ -2894,22 +3006,50 @@
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 8000);
     let kind = 'error';
-    let text = '连不上服务：请检查网络和服务地址，确认服务正在运行。';
+    let text = isLocal
+      ? '连不上服务：请确认已运行 python3 server.py；若浏览器弹出“允许访问本地网络”，请点允许。'
+      : '连不上服务：请检查网络和服务地址，确认服务正在运行。';
     try {
+      const headers = { 'X-Requested-With': 'CueNativeTranslator' };
+      if (token) headers['X-Cue-Token'] = token;
       const resp = await fetch(`${endpoint}/models`, {
-        headers: { 'X-Requested-With': 'CueNativeTranslator', 'X-Cue-Token': token },
+        headers,
         mode: 'cors',
         signal: abort.signal
       });
       if (resp.status === 401 || resp.status === 403) {
-        text = 'Token 不对：服务拒绝了它，请重新复制完整的 Token。';
+        text = isLocal
+          ? `服务拒绝了访问（HTTP ${resp.status}）：请确认服务运行在本机，或改用“连接已有的服务”填写 Token。`
+          : 'Token 不对：服务拒绝了它，请重新复制完整的 Token。';
       } else if (!resp.ok) {
         text = `连不上服务：这个地址返回了 HTTP ${resp.status}。`;
       } else {
         const data = await resp.json();
-        if (Array.isArray(data?.models) || Array.isArray(data?.providers)) {
+        if (Array.isArray(data?.providers)) {
+          const okProviders = data.providers.filter((p) => p && p.status === 'ok');
+          if (seq === guideTestSeq) {
+            guideDraft.remoteProviders = data.providers;
+            guideDraft.okProviders = okProviders;
+            guideDraft.testedOkCount = okProviders.length;
+            if (okProviders.length > 0) {
+              const first = okProviders[0];
+              const picked = pickGuideProviderModel(first);
+              guideDraft.selectedProvider = first.id;
+              guideDraft.selectedModel = picked.modelId;
+              guideDraft.selectedEffort = picked.effort;
+              kind = 'ok';
+              text = isLocal
+                ? `连上了，检测到 ${okProviders.length} 个可用工具。`
+                : `连上了，Token 有效，检测到 ${okProviders.length} 个可用工具。`;
+            } else {
+              kind = 'error';
+              text = '连上了，但没有检测到可用工具。请先安装 Claude Code、Codex 或 agy 后再试。';
+            }
+            renderGuideProviders();
+          }
+        } else if (Array.isArray(data?.models)) {
           kind = 'ok';
-          text = '连上了，Token 有效。';
+          text = isLocal ? '连上了。' : '连上了，Token 有效。';
         } else {
           text = '连不上服务：这个地址的回应不是 Cue 翻译服务。';
         }
@@ -2924,18 +3064,56 @@
 
   function commitGuideSettings() {
     const d = guideDraft;
-    const before = [getWorkMode(), getApiEndpoint(), getApiToken(), getDirectApiKey(), getDirectBaseUrl(), getDirectModel()].join('\n');
-    setWorkMode(d.mode);
-    const endpoint = d.endpoint.trim().replace(/\/+$/, '');
-    if (endpoint && endpoint !== getApiEndpoint()) setApiEndpoint(endpoint);
-    setApiToken(d.token);
-    if (d.mode === 'direct') {
+    const before = [
+      getWorkMode(),
+      localStorage.getItem('cue_api_endpoint') || '',
+      getApiToken(),
+      getSelectedProvider(),
+      getSelectedModel(),
+      getSelectedEffort(),
+      getDirectApiKey(),
+      getDirectBaseUrl(),
+      getDirectModel()
+    ].join('\n');
+    if (d.mode === 'local') {
+      setWorkMode('hub');
+      const endpoint = d.localEndpoint.trim().replace(/\/+$/, '');
+      if (endpoint) setApiEndpoint(endpoint);
+      setApiToken('');
+    } else if (d.mode === 'hub') {
+      setWorkMode('hub');
+      const endpoint = d.hubEndpoint.trim().replace(/\/+$/, '');
+      if (endpoint) setApiEndpoint(endpoint);
+      setApiToken(d.hubToken);
+    } else {
+      setWorkMode('direct');
       setDirectProvider(d.provider);
       setDirectApiKey(d.key.trim());
       setDirectBaseUrl(d.baseUrl.trim());
       setDirectModel(d.model.trim());
     }
-    const connectionChanged = before !== [getWorkMode(), getApiEndpoint(), getApiToken(), getDirectApiKey(), getDirectBaseUrl(), getDirectModel()].join('\n');
+    if (d.mode !== 'direct' && d.selectedProvider) {
+      if (Array.isArray(d.remoteProviders)) {
+        availableProviders = d.remoteProviders;
+        remoteModelsLoaded = true;
+      }
+      setSelectedProvider(d.selectedProvider);
+      if (d.selectedModel) setSelectedModel(d.selectedModel);
+      if (d.selectedEffort) setSelectedEffort(d.selectedEffort);
+      renderProviderOptions();
+    }
+    const after = [
+      getWorkMode(),
+      localStorage.getItem('cue_api_endpoint') || '',
+      getApiToken(),
+      getSelectedProvider(),
+      getSelectedModel(),
+      getSelectedEffort(),
+      getDirectApiKey(),
+      getDirectBaseUrl(),
+      getDirectModel()
+    ].join('\n');
+    const connectionChanged = before !== after;
     if (connectionChanged) {
       void fetchRemoteModels();
       void fetchEpisodeLibrary(getKey());
@@ -2949,18 +3127,33 @@
   }
 
   function initGuide() {
-    const bind = (id, field) => {
+    const bindProbeField = (id, field) => {
       $(id).oninput = (e) => {
         guideDraft[field] = e.target.value;
-        guideTestSeq++;
-        setGuideTestResult('', '');
+        resetGuideProbe();
       };
     };
-    bind('guide-endpoint', 'endpoint');
-    bind('guide-token', 'token');
-    bind('guide-direct-key', 'key');
-    bind('guide-direct-url', 'baseUrl');
-    bind('guide-direct-model', 'model');
+    const bindDirectField = (id, field) => {
+      $(id).oninput = (e) => {
+        guideDraft[field] = e.target.value;
+      };
+    };
+    bindProbeField('guide-local-endpoint', 'localEndpoint');
+    bindProbeField('guide-endpoint', 'hubEndpoint');
+    bindProbeField('guide-token', 'hubToken');
+    bindDirectField('guide-direct-key', 'key');
+    bindDirectField('guide-direct-url', 'baseUrl');
+    bindDirectField('guide-direct-model', 'model');
+    $('guide-provider').onchange = (e) => {
+      const ok = Array.isArray(guideDraft?.okProviders) ? guideDraft.okProviders : [];
+      const pObj = ok.find((p) => p.id === e.target.value);
+      if (!pObj) return;
+      const picked = pickGuideProviderModel(pObj);
+      guideDraft.selectedProvider = pObj.id;
+      guideDraft.selectedModel = picked.modelId;
+      guideDraft.selectedEffort = picked.effort;
+      $('guide-provider-model').textContent = picked.modelName ? `默认模型：${picked.modelName}` : '';
+    };
     $('guide-direct-provider').onchange = (e) => {
       guideDraft.provider = e.target.value;
       const preset = DIRECT_PRESETS[guideDraft.provider];
@@ -2970,8 +3163,16 @@
         $('guide-direct-model').value = preset.model;
       }
     };
-    $('guide-mode-hub').onclick = () => { guideDraft.mode = 'hub'; renderGuide(); };
-    $('guide-mode-direct').onclick = () => { guideDraft.mode = 'direct'; renderGuide(); };
+    const switchMode = (nextMode) => {
+      if (guideDraft.mode !== nextMode) {
+        guideDraft.mode = nextMode;
+        resetGuideProbe();
+      }
+      renderGuide();
+    };
+    $('guide-mode-local').onclick = () => switchMode('local');
+    $('guide-mode-hub').onclick = () => switchMode('hub');
+    $('guide-mode-direct').onclick = () => switchMode('direct');
     $('guide-test').onclick = () => { void testGuideConnection(); };
     $('guide-auto').onchange = (e) => { guideDraft.auto = Boolean(e.target.checked); };
     $('guide-skip').onclick = closeGuide;
@@ -4353,6 +4554,7 @@
         text-align: left;
       }
       @media (max-width: 420px) { #guide, #guide-chip { right: 8px; } }
+      @media (max-height: 460px) { #guide { top: 62px; max-height: calc(100vh - 74px); } }
       #guide-chip { padding: 7px 12px; border-radius: 999px; font-size: 12px; }
       #guide-chip.cue-hidden { opacity: 0; visibility: hidden; pointer-events: none; }
       .guide-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 12px 14px 0; }
@@ -4362,10 +4564,21 @@
       .guide-body p { margin: 0 0 8px; color: #d1d5db; }
       .guide-body label.guide-field { display: block; margin: 8px 0 0; font-size: 10.5px; color: var(--cue-muted); }
       .guide-field input, .guide-field select { display: block; width: 100%; margin-top: 3px; padding: 6px 8px; font-size: 12px; }
+      .guide-modes { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+      .guide-mode-opt { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 10px; border: 1px solid var(--cue-border); border-radius: 7px; background: rgba(255, 255, 255, 0.03); color: var(--cue-text); font-size: 11.5px; text-align: left; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
+      .guide-mode-opt:hover { background: rgba(255, 255, 255, 0.07); }
+      .guide-mode-opt.active { border-color: var(--cue-accent); background: rgba(229, 9, 20, 0.12); font-weight: 600; }
+      .guide-mode-opt:focus-visible, #guide button:focus-visible { outline: 2px solid #fca5a5; outline-offset: 1px; }
+      .guide-mode-badge { flex-shrink: 0; font-size: 9.5px; font-weight: 500; padding: 1px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); color: var(--cue-muted); }
+      .guide-mode-opt.active .guide-mode-badge { background: rgba(229, 9, 20, 0.22); color: #fecaca; }
+      .guide-note { margin: 8px 0 0; font-size: 10.5px; line-height: 1.45; color: var(--cue-muted); }
+      .guide-note code { padding: 1px 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); color: #e5e7eb; font-family: "SF Mono", Menlo, Monaco, Consolas, monospace; font-size: 10.5px; user-select: all; }
+      .guide-hint { margin-top: 4px; font-size: 10.5px; color: var(--cue-muted); }
+      .guide-provider-wrap { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--cue-border); }
       .guide-body a { color: #93c5fd; }
       .guide-check { display: flex; gap: 8px; align-items: center; margin-top: 10px; font-weight: 600; cursor: pointer; }
       .guide-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--cue-accent); }
-      .guide-result { margin-top: 8px; }
+      .guide-result { margin-top: 8px; font-size: 11px; }
       .guide-result.ok { color: #4ade80; }
       .guide-result.error { color: #f87171; }
       .guide-result.pending { color: var(--cue-muted); }
@@ -4376,7 +4589,7 @@
       .text-button { border: 0; background: none; padding: 4px 2px; color: var(--cue-muted); font-size: 11px; text-decoration: underline; }
       .text-button:hover { color: var(--cue-text); }
       @media (prefers-reduced-motion: reduce) {
-        .switch, .switch::after { transition: none; }
+        .switch, .switch::after, .guide-mode-opt { transition: none; }
       }
 
       .cue-buffer-toast {
@@ -4426,16 +4639,34 @@
       </div>
       <div class="guide-body">
         <div id="guide-page-1">
-          <div class="segmented">
-            <button id="guide-mode-hub">私有服务</button>
-            <button id="guide-mode-direct">直连模式</button>
+          <div class="guide-modes" role="radiogroup" aria-label="连接方式">
+            <button id="guide-mode-local" class="guide-mode-opt active" type="button" role="radio" aria-checked="true">
+              <span>用我电脑上的 Claude Code / Codex / agy</span>
+              <span class="guide-mode-badge">默认</span>
+            </button>
+            <button id="guide-mode-hub" class="guide-mode-opt" type="button" role="radio" aria-checked="false">
+              <span>连接已有的服务</span>
+            </button>
+            <button id="guide-mode-direct" class="guide-mode-opt" type="button" role="radio" aria-checked="false">
+              <span>直连 API</span>
+            </button>
           </div>
-          <div id="guide-hub">
-            <label class="guide-field">服务地址（已填好）<input id="guide-endpoint" type="text" autocomplete="off" spellcheck="false"></label>
+          <div id="guide-local">
+            <p class="guide-note" style="margin-top:0">下载仓库 <a href="${CUE_REPO_URL}" target="_blank" rel="noopener noreferrer">github.com/datiewang/cue-translation-api ↗</a>，终端运行 <code>python3 server.py</code>；请先在电脑上登录所选工具。</p>
+            <label class="guide-field">本机服务地址（无需 Token）<input id="guide-local-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="${LOCAL_DEFAULT_ENDPOINT}"></label>
+            <p class="guide-note">若浏览器弹出“允许访问本地网络”，请点允许。Safari 会拦截 HTTPS 页面访问本机 HTTP 地址，请用 Chrome 或 Edge。</p>
+          </div>
+          <div id="guide-hub" hidden>
+            <label class="guide-field">服务地址<input id="guide-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="https://your-server.example/cue-api/v1"></label>
             <label class="guide-field">Token<input id="guide-token" type="password" autocomplete="off" placeholder="粘贴访问 Token"></label>
-            <p style="margin-top:6px"><a href="https://wiki.drycola.com/monitor/" target="_blank" rel="noopener noreferrer">到 Cue 字幕工具页获取 Token ↗</a></p>
-            <button id="guide-test" class="step-button">测试连接</button>
+          </div>
+          <div id="guide-remote-test" style="margin-top:8px">
+            <button id="guide-test" class="step-button" type="button">测试连接</button>
             <div id="guide-test-result" class="guide-result" role="status" hidden></div>
+            <div id="guide-provider-wrap" class="guide-provider-wrap" hidden>
+              <label class="guide-field">选择要使用的工具（已检测到程序，请确认已在电脑上登录）<select id="guide-provider"></select></label>
+              <div id="guide-provider-model" class="guide-hint"></div>
+            </div>
           </div>
           <div id="guide-direct" hidden>
             <label class="guide-field">服务商<select id="guide-direct-provider">
